@@ -18,7 +18,7 @@
 //!   the diff can use a monotonic highest-id cursor (review item B) instead of a
 //!   non-monotone count.
 //!
-//! # Conditional list requests (ADR-0034)
+//! # Conditional list requests (ADR-0035)
 //!
 //! The three lists are fetched with `If-None-Match` and the `ETag` of the last
 //! body, so an unchanged list comes back `304 Not Modified`, which GitHub does not

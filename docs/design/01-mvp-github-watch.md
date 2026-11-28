@@ -25,7 +25,7 @@
 > new reviews / review threads / PR comments (diffed by highest-seen **id**, not a
 > bare count, so an add is never missed when a concurrent delete cancels the
 > count — each list is fetched with `If-None-Match`, so an unchanged one is a 304
-> that costs no REST quota, [ADR-0034](../adr/0034-github-list-polls-are-conditional.md)),
+> that costs no REST quota, [ADR-0035](../adr/0035-github-list-polls-are-conditional.md)),
 > and whole-PR **CI rollup** transitions **into failure** (event body lists
 > the newly-failed checks with the URL each reports at). Every edge also publishes a
 > one-line `subject` linking to the thing that changed

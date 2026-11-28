@@ -775,7 +775,7 @@ fn review_requests_set_changed_while_paging_is_skipped() {
     assert_eq!(result.baseline_count(), 1, "only the first poll's baseline");
 }
 
-/// **An unchanged list is not billed** (ADR-0034). After the first full fetch,
+/// **An unchanged list is not billed** (ADR-0035). After the first full fetch,
 /// each list is requested with its last `ETag`; while it stays the same GitHub
 /// answers 304, which costs no quota, and the poll reuses the id it already had.
 /// A changed list is fetched in full again and its edge still fires once.

@@ -1,4 +1,4 @@
-# ADR-0034: The github-pr adapter's list polls are conditional, with ETags held in memory
+# ADR-0035: The github-pr adapter's list polls are conditional, with ETags held in memory
 
 - Status: Accepted
 - Date: 2026-11-29
