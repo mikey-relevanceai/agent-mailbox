@@ -57,40 +57,9 @@ fn github_pr_adapter_bin() -> String {
     bin.to_str().expect("adapter bin path is utf8").to_string()
 }
 
-// ---- the fake gh (clamping fixture emitter, same shape as the adapter's own) ---
+// ---- the fake gh: the one the adapter tests use, shared so the two cannot drift ---
 
-const FAKE_GH: &str = r#"#!/usr/bin/env bash
-set -euo pipefail
-dir="${MAILBOX_FAKE_GH_DIR:?MAILBOX_FAKE_GH_DIR must be set}"
-case "${1:-}" in
-  pr) key="pr" ;;
-  api)
-    case "${2:-}" in
-      */pulls/*/reviews) key="reviews" ;;
-      */issues/*/comments) key="issue_comments" ;;
-      */pulls/*/comments) key="thread_comments" ;;
-      search/issues) key="search" ;;
-      *) echo "fake-gh: unknown api path ${2:-}" >&2; exit 2 ;;
-    esac ;;
-  *) echo "fake-gh: unsupported invocation: $*" >&2; exit 2 ;;
-esac
-ctr="$dir/counter.$key"
-i=0
-if [ -f "$ctr" ]; then i="$(cat "$ctr")"; fi
-max=0
-for f in "$dir/$key".*; do
-  [ -e "$f" ] || continue
-  n="${f##*.}"
-  case "$n" in (*[!0-9]*) continue ;; esac
-  if [ "$n" -gt "$max" ]; then max="$n"; fi
-done
-use="$i"
-if [ "$i" -gt "$max" ]; then use="$max"; fi
-echo $((i + 1)) > "$ctr"
-f="$dir/$key.$use"
-if [ ! -f "$f" ]; then echo "fake-gh: missing fixture $f" >&2; exit 3; fi
-cat "$f"
-"#;
+const FAKE_GH: &str = include_str!("../../../adapters/github-pr-adapter/tests/fake-gh.sh");
 
 /// Write the fake gh + its fixtures into a dir: poll 0 mergeable, poll 1+
 /// conflicting (the clamp repeats the tail, so conflicting persists on every later

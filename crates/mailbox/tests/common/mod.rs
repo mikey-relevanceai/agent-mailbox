@@ -171,46 +171,8 @@ pub fn slack_adapter_bin() -> String {
 
 // ---- the fake `gh` (recorded-fixture emitter, card 10's seam) -----------------
 
-/// A fake `gh` that dispatches on the subcommand (`pr` vs `api`, and for `api` on
-/// the endpoint path), advances a per-sequence counter, and clamps to the last
-/// fixture so an extra poll repeats the tail rather than erroring. Identical in
-/// shape to the one cards 10's `github_pr_e2e.rs` / `adapter_e2e.rs` use — kept
-/// here so the e2e suite drives the real poll→diff→publish loop with no network.
-const FAKE_GH: &str = r#"#!/usr/bin/env bash
-set -euo pipefail
-dir="${MAILBOX_FAKE_GH_DIR:?MAILBOX_FAKE_GH_DIR must be set}"
-case "${1:-}" in
-  pr) key="pr" ;;
-  api)
-    case "${2:-}" in
-      */pulls/*/reviews) key="reviews" ;;
-      */issues/*/comments) key="issue_comments" ;;
-      */pulls/*/comments) key="thread_comments" ;;
-      *) echo "fake-gh: unknown api path ${2:-}" >&2; exit 2 ;;
-    esac ;;
-  *) echo "fake-gh: unsupported invocation: $*" >&2; exit 2 ;;
-esac
-# NOTE: this counter read-then-write is NOT atomic. It is correct only because the
-# adapter calls gh sequentially per key (one poll at a time); a future concurrent
-# caller would need file locking here or the count (which the "no further API
-# calls" assertions rely on) would silently under-count.
-ctr="$dir/counter.$key"
-i=0
-if [ -f "$ctr" ]; then i="$(cat "$ctr")"; fi
-max=0
-for f in "$dir/$key".*; do
-  [ -e "$f" ] || continue
-  n="${f##*.}"
-  case "$n" in (*[!0-9]*) continue ;; esac
-  if [ "$n" -gt "$max" ]; then max="$n"; fi
-done
-use="$i"
-if [ "$i" -gt "$max" ]; then use="$max"; fi
-echo $((i + 1)) > "$ctr"
-f="$dir/$key.$use"
-if [ ! -f "$f" ]; then echo "fake-gh: missing fixture $f" >&2; exit 3; fi
-cat "$f"
-"#;
+/// The shared fake `gh`; its header says what it emulates.
+const FAKE_GH: &str = include_str!("../../../../adapters/github-pr-adapter/tests/fake-gh.sh");
 
 /// A stable, edge-free PR view: mergeable, one passing check. Scenarios that only
 /// need the poller ALIVE (the lifecycle scenarios 2–6) baseline on this and never
