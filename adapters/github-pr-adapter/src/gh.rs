@@ -18,6 +18,16 @@
 //!   the diff can use a monotonic highest-id cursor (review item B) instead of a
 //!   non-monotone count.
 //!
+//! # Conditional list requests (ADR-0035)
+//!
+//! The three lists are fetched with `If-None-Match` and the `ETag` of the last
+//! body, so an unchanged list comes back `304 Not Modified`, which GitHub does not
+//! bill against the 5,000/hr core limit
+//! (<https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests-if-appropriate>).
+//! Without it, every poll of every list was billed. The tags live in this
+//! process's memory only, so a restart costs one billed call per list; persisting
+//! them would need a protocol and storage change for what is only a cache.
+//!
 //! # Strict, fail-CLOSED parsing (review item A)
 //!
 //! A structurally-valid-but-incomplete gh response (a missing/null `mergeable`,
@@ -36,7 +46,10 @@
 //! triggers an in-adapter backoff-and-retry (bounded — review item G), and
 //! anything else is a fatal [`GhError::Failed`].
 
+use std::sync::Mutex;
+
 use serde_json::Value;
+use tracing::debug;
 
 use crate::snapshot::{CiRollup, FailedCheck, MergeableObserved, Observation, PrStateObserved};
 
@@ -124,6 +137,168 @@ impl Gh {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         Err(classify_failure(&stderr))
     }
+
+    /// A full GET of a REST list. No tag is sent, so a 304 cannot be the answer
+    /// and is treated as a response we cannot account for.
+    async fn get_fresh(&self, path: &str) -> Result<Fresh, GhError> {
+        match interpret_get(path, &self.get_included(path, None).await?)? {
+            Conditional::Fresh(fresh) => Ok(fresh),
+            Conditional::NotModified => Err(GhError::Parse(format!(
+                "{path} answered 304 to a request that sent no ETag"
+            ))),
+        }
+    }
+
+    /// A GET of a REST list that GitHub answers with 304 if `etag` is still
+    /// current.
+    async fn get_if_none_match(&self, path: &str, etag: &ETag) -> Result<Conditional, GhError> {
+        interpret_get(path, &self.get_included(path, Some(etag)).await?)
+    }
+
+    /// Run `gh api <path> --include`, plus `If-None-Match` when given a tag, and
+    /// hand back what it printed whatever its exit code: `gh` exits 1 on a 304, so
+    /// [`interpret_get`] decides from the status line, not here.
+    async fn get_included(
+        &self,
+        path: &str,
+        if_none_match: Option<&ETag>,
+    ) -> Result<GetOutput, GhError> {
+        // The path stays the first argument after `api`, where the test fake
+        // dispatches on it.
+        let mut args = vec!["api".to_string(), path.to_string(), "--include".to_string()];
+        if let Some(etag) = if_none_match {
+            args.push("--header".to_string());
+            args.push(format!("If-None-Match: {}", etag.0));
+        }
+        let output = tokio::process::Command::new(&self.bin)
+            .args(&args)
+            .output()
+            .await
+            .map_err(|source| GhError::Spawn {
+                bin: self.bin.clone(),
+                source,
+            })?;
+        Ok(GetOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8(output.stdout)
+                .map_err(|err| GhError::Parse(format!("gh stdout was not UTF-8: {err}")))?,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+/// What one `gh api --include` invocation printed, and whether it exited 0.
+#[derive(Debug)]
+struct GetOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+/// Decide what a `gh api --include` GET returned.
+///
+/// A 304 status line wins over the exit code, because `gh` exits 1 on one
+/// ("gh: HTTP 304"). Any other non-zero exit is classified from stderr exactly as
+/// [`Gh::run`] does, so a rate limit still backs off and a missing login is still
+/// fatal. A zero exit must carry a 2xx status line; anything else is a transient
+/// parse error, so the poll is skipped and the baseline kept.
+fn interpret_get(path: &str, out: &GetOutput) -> Result<Conditional, GhError> {
+    let response = parse_included(&out.stdout);
+    if matches!(&response, Some(response) if response.status == 304) {
+        return Ok(Conditional::NotModified);
+    }
+    if !out.success {
+        return Err(classify_failure(&out.stderr));
+    }
+    match response {
+        Some(response) if (200..300).contains(&response.status) => Ok(Conditional::Fresh(Fresh {
+            etag: response.etag,
+            body: response.body.to_string(),
+        })),
+        Some(response) => Err(GhError::Parse(format!(
+            "{path} exited 0 with HTTP {}",
+            response.status
+        ))),
+        None => Err(GhError::Parse(format!(
+            "{path} printed no HTTP status line despite --include"
+        ))),
+    }
+}
+
+/// An entity tag GitHub sent for a list body. Opaque: it is sent back verbatim,
+/// weak (`W/"…"`) or strong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ETag(String);
+
+/// A full list body, billed, with the tag to send next time if GitHub gave one.
+#[derive(Debug, PartialEq, Eq)]
+struct Fresh {
+    etag: Option<ETag>,
+    body: String,
+}
+
+/// What a conditional GET returned.
+#[derive(Debug, PartialEq, Eq)]
+enum Conditional {
+    /// The list is unchanged since the `ETag` that was sent. Not billed.
+    NotModified,
+    Fresh(Fresh),
+}
+
+/// The three REST lists a PR poll reads, each a monotonic highest-id cursor.
+#[derive(Debug, Clone, Copy)]
+enum PrList {
+    Reviews,
+    IssueComments,
+    ReviewComments,
+}
+
+impl PrList {
+    /// `pulls/N/comments` is labelled "review threads" because that is the name
+    /// the `NewReviewThreads` edge and its log lines already use.
+    fn label(self) -> &'static str {
+        match self {
+            PrList::Reviews => "reviews",
+            PrList::IssueComments => "comments",
+            PrList::ReviewComments => "review threads",
+        }
+    }
+
+    fn path(self, owner: &str, repo: &str, number: u64) -> String {
+        match self {
+            PrList::Reviews => format!("repos/{owner}/{repo}/pulls/{number}/reviews"),
+            PrList::IssueComments => format!("repos/{owner}/{repo}/issues/{number}/comments"),
+            PrList::ReviewComments => format!("repos/{owner}/{repo}/pulls/{number}/comments"),
+        }
+    }
+}
+
+/// The last body seen for one list, reduced to what the diff needs. The max id
+/// is stored rather than the body because a 304 means "the body you hold is
+/// current", and the max id is all this adapter ever reads from it.
+#[derive(Debug, Clone)]
+struct CachedList {
+    etag: ETag,
+    max_id: u64,
+}
+
+/// One cache slot per [`PrList`], chosen by an exhaustive match so a new list
+/// cannot compile without a slot of its own.
+#[derive(Debug, Default)]
+struct ListCache {
+    reviews: Option<CachedList>,
+    issue_comments: Option<CachedList>,
+    review_comments: Option<CachedList>,
+}
+
+impl ListCache {
+    fn slot(&mut self, list: PrList) -> &mut Option<CachedList> {
+        match list {
+            PrList::Reviews => &mut self.reviews,
+            PrList::IssueComments => &mut self.issue_comments,
+            PrList::ReviewComments => &mut self.review_comments,
+        }
+    }
 }
 
 /// A poll client bound to one PR, shelling out to `gh` under the given identity.
@@ -132,6 +307,9 @@ pub struct GhClient {
     owner: String,
     repo: String,
     number: u64,
+    /// A `Mutex` only so `observe` can take `&self`; it is never held across an
+    /// `.await`.
+    lists: Mutex<ListCache>,
 }
 
 impl GhClient {
@@ -142,6 +320,7 @@ impl GhClient {
             owner: owner.into(),
             repo: repo.into(),
             number,
+            lists: Mutex::new(ListCache::default()),
         }
     }
 
@@ -159,8 +338,9 @@ impl GhClient {
     }
 
     /// Poll GitHub once and build an [`Observation`]. Four `gh` calls (pr view +
-    /// three REST lists). A rate limit or parse failure on *any* call surfaces so
-    /// the caller backs off/skips the whole poll.
+    /// three conditional REST lists, each billed only when its list changed). A
+    /// rate limit or parse failure on *any* call surfaces so the caller backs
+    /// off/skips the whole poll.
     pub async fn observe(&self) -> Result<Observation, GhError> {
         let view = self
             .run(&[
@@ -178,9 +358,9 @@ impl GhClient {
             .await?;
         let pr = parse_pr_view(&view)?;
 
-        let max_review_id = self.max_id("reviews", "pulls", "reviews").await?;
-        let max_comment_id = self.max_id("comments", "issues", "comments").await?;
-        let max_review_thread_id = self.max_id("review threads", "pulls", "comments").await?;
+        let max_review_id = self.max_id(PrList::Reviews).await?;
+        let max_comment_id = self.max_id(PrList::IssueComments).await?;
+        let max_review_thread_id = self.max_id(PrList::ReviewComments).await?;
 
         Ok(Observation {
             state: pr.state,
@@ -194,16 +374,97 @@ impl GhClient {
         })
     }
 
-    /// Fetch a REST list endpoint (`repos/{o}/{r}/{parent}/{n}/{leaf}`) and return
+    /// Fetch one REST list, conditionally once there is a tag for it, and return
     /// the highest integer `id` in it (0 for a real empty list).
-    async fn max_id(&self, label: &str, parent: &str, leaf: &str) -> Result<u64, GhError> {
-        let path = format!(
-            "repos/{}/{}/{}/{}/{}",
-            self.owner, self.repo, parent, self.number, leaf
+    ///
+    /// The cache is written only after a body parses, so a malformed response
+    /// can never become the thing later 304s vouch for.
+    async fn max_id(&self, list: PrList) -> Result<u64, GhError> {
+        let path = list.path(&self.owner, &self.repo, self.number);
+        let cached = self.lock_lists().slot(list).clone();
+        let previous_max_id = cached.as_ref().map(|cached| cached.max_id);
+        let fresh = match cached {
+            Some(cached) => match self.gh.get_if_none_match(&path, &cached.etag).await? {
+                Conditional::NotModified => {
+                    debug!(
+                        list = list.label(),
+                        max_id = cached.max_id,
+                        "list unchanged (304, not billed)"
+                    );
+                    return Ok(cached.max_id);
+                }
+                Conditional::Fresh(fresh) => fresh,
+            },
+            None => self.gh.get_fresh(&path).await?,
+        };
+        let max_id = parse_max_id(list.label(), &fresh.body)?;
+        // A `previous_max_id` means a tag was sent and the list had changed; none
+        // means a first fetch, or a list GitHub sent no tag for last time.
+        debug!(
+            list = list.label(),
+            max_id,
+            previous_max_id,
+            got_etag = fresh.etag.is_some(),
+            "list fetched (billed)"
         );
-        let body = self.run(&["api".to_string(), path]).await?;
-        parse_max_id(label, &body)
+        *self.lock_lists().slot(list) = fresh.etag.map(|etag| CachedList { etag, max_id });
+        Ok(max_id)
     }
+
+    /// A poisoned lock only means a panic elsewhere mid-update; the worst a stale
+    /// entry can do is cost one billed call, so carry on with what is there.
+    fn lock_lists(&self) -> std::sync::MutexGuard<'_, ListCache> {
+        self.lists
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// A `gh api --include` response split into the parts this adapter reads.
+#[derive(Debug, PartialEq, Eq)]
+struct Included<'a> {
+    status: u16,
+    etag: Option<ETag>,
+    body: &'a str,
+}
+
+/// Split `gh api --include` output into status, `ETag` and body, or `None` if it
+/// does not start with an HTTP status line. `gh` ends the status line with `\n`
+/// and each header with `\r\n` (measured with gh 2.105.0 against api.github.com), so
+/// both endings are accepted throughout.
+fn parse_included(stdout: &str) -> Option<Included<'_>> {
+    let (status_line, mut rest) = stdout.split_once('\n')?;
+    let mut parts = status_line.trim_end_matches('\r').split(' ');
+    if !parts.next()?.starts_with("HTTP/") {
+        return None;
+    }
+    let status = parts.next()?.parse().ok()?;
+
+    let mut etag = None;
+    loop {
+        let (line, after) = rest.split_once('\n').unwrap_or((rest, ""));
+        rest = after;
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("etag")
+        {
+            let value = value.trim();
+            if !value.is_empty() {
+                etag = Some(ETag(value.to_string()));
+            }
+        }
+        if rest.is_empty() {
+            break;
+        }
+    }
+    Some(Included {
+        status,
+        etag,
+        body: rest,
+    })
 }
 
 /// Classify a failed `gh` invocation from its stderr. Rate-limit is checked first
@@ -443,6 +704,130 @@ fn check_url(check: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn output(success: bool, stdout: &str, stderr: &str) -> GetOutput {
+        GetOutput {
+            success,
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+        }
+    }
+
+    /// Every way a `gh api --include` GET can come back, and what each must mean.
+    /// The status line decides a 304 even though `gh` exits 1 on one; any other
+    /// failure keeps the stderr classification the rest of the adapter relies on;
+    /// and a zero exit that is not a 2xx response is never read as a body.
+    #[test]
+    fn interpret_get_decides_from_the_status_line_then_stderr() {
+        let ok = output(true, "HTTP/2.0 200 OK\nEtag: W/\"t\"\r\n\r\n[]", "");
+        assert_eq!(
+            interpret_get("p", &ok).unwrap(),
+            Conditional::Fresh(Fresh {
+                etag: Some(ETag("W/\"t\"".to_string())),
+                body: "[]".to_string(),
+            })
+        );
+
+        let not_modified = output(false, "HTTP/2.0 304 Not Modified\n\r\n", "gh: HTTP 304");
+        assert_eq!(
+            interpret_get("p", &not_modified).unwrap(),
+            Conditional::NotModified
+        );
+
+        let rate_limited = output(
+            false,
+            "HTTP/2.0 403 Forbidden\nX-Ratelimit-Remaining: 0\r\n\r\n{}",
+            "gh: API rate limit exceeded for user ID 1.",
+        );
+        assert!(matches!(
+            interpret_get("p", &rate_limited),
+            Err(GhError::RateLimited(_))
+        ));
+
+        let logged_out = output(
+            false,
+            "",
+            "To get started with GitHub CLI, please run: gh auth login",
+        );
+        assert!(matches!(
+            interpret_get("p", &logged_out),
+            Err(GhError::AuthMissing(_))
+        ));
+
+        let server_error = output(false, "HTTP/2.0 502 Bad Gateway\n\r\n", "gh: HTTP 502");
+        assert!(
+            matches!(interpret_get("p", &server_error), Err(GhError::Failed(_))),
+            "a non-304 failure keeps the stderr classification"
+        );
+
+        for (case, stdout) in [
+            (
+                "a zero exit with a non-2xx status",
+                "HTTP/2.0 404 Not Found\n\r\n{}",
+            ),
+            ("a zero exit with no status line", "[{\"id\":1}]"),
+        ] {
+            assert!(
+                matches!(
+                    interpret_get("p", &output(true, stdout, "")),
+                    Err(GhError::Parse(_))
+                ),
+                "{case} must be a transient parse error"
+            );
+        }
+    }
+
+    /// The framing `gh api --include` printed against api.github.com (gh 2.105.0):
+    /// `\n` after the status line, `\r\n` after each header and the blank line.
+    #[test]
+    fn parses_included_output_as_gh_prints_it() {
+        let out = "HTTP/2.0 200 OK\nCache-Control: private, max-age=60\r\nEtag: W/\"5d33\"\r\nX-Ratelimit-Remaining: 3680\r\n\r\n[{\"id\":3}]";
+        assert_eq!(
+            parse_included(out),
+            Some(Included {
+                status: 200,
+                etag: Some(ETag("W/\"5d33\"".to_string())),
+                body: "[{\"id\":3}]",
+            })
+        );
+
+        let not_modified = "HTTP/2.0 304 Not Modified\nEtag: \"5d33\"\r\n\r\n";
+        let parsed = parse_included(not_modified).expect("a 304 parses");
+        assert_eq!(parsed.status, 304);
+        assert_eq!(parsed.body, "");
+    }
+
+    /// Header names are case-insensitive, a response may carry no tag, and output
+    /// that does not open with a status line is not a response at all, so it can
+    /// never be mistaken for a 304.
+    #[test]
+    fn parse_included_handles_case_absence_and_garbage() {
+        let lower = parse_included("HTTP/1.1 200 OK\r\netag: \"a\"\r\n\r\n[]").unwrap();
+        assert_eq!(lower.etag, Some(ETag("\"a\"".to_string())));
+        assert_eq!(lower.body, "[]");
+
+        let untagged = parse_included("HTTP/2.0 200 OK\nServer: x\r\n\r\n[]").unwrap();
+        assert_eq!(untagged.etag, None);
+
+        let bare = parse_included("HTTP/2.0 200\nEtag:   \r\n\r\n[]").unwrap();
+        assert_eq!(bare.status, 200, "a status line without a reason phrase");
+        assert_eq!(bare.etag, None, "a blank tag is no tag");
+
+        let headers_only = parse_included("HTTP/2.0 304 Not Modified\nEtag: \"a\"\r\n").unwrap();
+        assert_eq!(headers_only.status, 304, "no blank line after the headers");
+        assert_eq!(headers_only.body, "");
+
+        let blank_lines_in_body =
+            parse_included("HTTP/2.0 200 OK\nEtag: \"a\"\r\n\r\n\r\n[\r\n\r\n]").unwrap();
+        assert_eq!(
+            blank_lines_in_body.body, "\r\n[\r\n\r\n]",
+            "only the first blank line ends the headers"
+        );
+
+        assert_eq!(parse_included("[{\"id\":1}]"), None);
+        assert_eq!(parse_included(""), None);
+        assert_eq!(parse_included("HTTP/2.0 abc\n\r\n"), None);
+    }
 
     #[test]
     fn classifies_rate_limit_before_anything_else() {

@@ -38,49 +38,8 @@ fn adapter_bin() -> &'static str {
     env!("CARGO_BIN_EXE_mailbox-github-pr-adapter")
 }
 
-/// A fake `gh` that dispatches on the subcommand (`pr` vs `api`, and for `api` on
-/// the endpoint path), advances a per-sequence counter, clamps to the last
-/// fixture, and honours `@AUTH` / `@RATE` directive fixtures. Fixtures live in
-/// `$MAILBOX_FAKE_GH_DIR` named `<seq>.<i>` where seq ∈ {pr, reviews,
-/// issue_comments, thread_comments, search}. Every `search` invocation's argv is
-/// appended to `search.args`, one argument per line.
-const FAKE_GH: &str = r#"#!/usr/bin/env bash
-set -euo pipefail
-dir="${MAILBOX_FAKE_GH_DIR:?MAILBOX_FAKE_GH_DIR must be set}"
-case "${1:-}" in
-  pr) key="pr" ;;
-  api)
-    case "${2:-}" in
-      */pulls/*/reviews) key="reviews" ;;
-      */issues/*/comments) key="issue_comments" ;;
-      */pulls/*/comments) key="thread_comments" ;;
-      search/issues) key="search"; printf '%s\n' "$@" >> "$dir/search.args" ;;
-      *) echo "fake-gh: unknown api path ${2:-}" >&2; exit 2 ;;
-    esac ;;
-  *) echo "fake-gh: unsupported invocation: $*" >&2; exit 2 ;;
-esac
-ctr="$dir/counter.$key"
-i=0
-if [ -f "$ctr" ]; then i="$(cat "$ctr")"; fi
-max=0
-for f in "$dir/$key".*; do
-  [ -e "$f" ] || continue
-  n="${f##*.}"
-  case "$n" in (*[!0-9]*) continue ;; esac
-  if [ "$n" -gt "$max" ]; then max="$n"; fi
-done
-use="$i"
-if [ "$i" -gt "$max" ]; then use="$max"; fi
-echo $((i + 1)) > "$ctr"
-f="$dir/$key.$use"
-if [ ! -f "$f" ]; then echo "fake-gh: missing fixture $f" >&2; exit 3; fi
-directive="$(head -n1 "$f")"
-case "$directive" in
-  @AUTH) echo "gh: To get started with GitHub CLI, please run: gh auth login" >&2; exit 4 ;;
-  @RATE) echo "gh: API rate limit exceeded for user ID 1" >&2; exit 1 ;;
-  *) cat "$f" ;;
-esac
-"#;
+/// The shared fake `gh`; its header says what it emulates.
+const FAKE_GH: &str = include_str!("fake-gh.sh");
 
 /// A test harness: a fixture dir plus the fake `gh` script, both in a tempdir.
 struct FakeGh {
@@ -116,6 +75,16 @@ impl FakeGh {
 
     fn reviews(&self, i: usize, body: &str) -> &Self {
         self.fixture("reviews", i, body)
+    }
+
+    /// The HTTP status the fake answered each call to list `seq` with, in order:
+    /// `200` is a billed body, `304` an unchanged list GitHub does not bill.
+    fn billing(&self, seq: &str) -> Vec<u16> {
+        std::fs::read_to_string(self.dir.path().join(format!("billing.{seq}")))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.parse().expect("billing line is a status"))
+            .collect()
     }
 
     /// Write a `pr` directive fixture (`@AUTH` / `@RATE`) for poll index `i`.
@@ -804,4 +773,108 @@ fn review_requests_set_changed_while_paging_is_skipped() {
     assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
     assert_eq!(result.publish_count(), 0, "{}", result.stdout);
     assert_eq!(result.baseline_count(), 1, "only the first poll's baseline");
+}
+
+/// **An unchanged list is not billed** (ADR-0035). After the first full fetch,
+/// each list is requested with its last `ETag`; while it stays the same GitHub
+/// answers 304, which costs no quota, and the poll reuses the id it already had.
+/// A changed list is fetched in full again and its edge still fires once.
+#[test]
+fn unchanged_lists_are_answered_304_and_a_change_still_fires() {
+    let fake = FakeGh::new();
+    fake.pr(0, pr_mergeable_ci_success());
+    fake.reviews(0, r#"[{"id":7}]"#);
+    fake.reviews(1, r#"[{"id":7}]"#);
+    fake.reviews(2, r#"[{"id":7}]"#);
+    fake.reviews(3, r#"[{"id":7},{"id":8}]"#);
+    fake.reviews(4, r#"[{"id":7},{"id":8}]"#);
+
+    let result = run_adapter(&fake, config(5, Value::Null), &[]);
+    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+
+    assert_eq!(
+        fake.billing("reviews"),
+        vec![200, 304, 304, 200, 304],
+        "billed once to baseline, once for the change, and never while unchanged"
+    );
+    assert_eq!(
+        fake.billing("issue_comments"),
+        vec![200, 304, 304, 304, 304]
+    );
+    assert_eq!(
+        fake.billing("thread_comments"),
+        vec![200, 304, 304, 304, 304]
+    );
+    assert_eq!(
+        result.edge_count("new_reviews"),
+        1,
+        "a 304 reuses the cached id, so it neither fires nor loses the later review"
+    );
+    assert_eq!(
+        result.last_baseline().expect("a baseline")["max_review_id"],
+        8
+    );
+}
+
+/// **A malformed list body is never cached.** If its tag were kept, the next poll
+/// would get a 304 that vouches for a body nobody parsed. Here the bad body is
+/// fetched in full every time it is served, and the poll after it is too.
+#[test]
+fn a_malformed_list_body_is_refetched_not_vouched_for() {
+    let fake = FakeGh::new();
+    fake.pr(0, pr_mergeable_ci_success());
+    fake.reviews(0, r#"[{"id":7}]"#);
+    fake.reviews(1, r#"{"message":"oops"}"#);
+    fake.reviews(2, r#"{"message":"oops"}"#);
+    fake.reviews(3, r#"[{"id":7},{"id":8}]"#);
+
+    // Two COMPLETED polls: the baseline and poll 3. Polls 1 and 2 are skipped as
+    // transient and do not count.
+    let result = run_adapter(&fake, config(2, Value::Null), &[]);
+    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+
+    assert_eq!(fake.billing("reviews"), vec![200, 200, 200, 200]);
+    assert_eq!(result.edge_count("new_reviews"), 1);
+}
+
+/// **A rate limit on a list keeps that list's tag.** The retry after the backoff
+/// is still conditional, so an outage does not cost a billed refetch of every
+/// list once it ends.
+#[test]
+fn a_rate_limited_list_keeps_its_tag_for_the_retry() {
+    let fake = FakeGh::new();
+    fake.pr(0, pr_mergeable_ci_success());
+    fake.reviews(0, r#"[{"id":7}]"#);
+    fake.fixture("reviews", 1, "@RATE");
+    fake.reviews(2, r#"[{"id":7}]"#);
+
+    let result = run_adapter(
+        &fake,
+        config(2, Value::Null),
+        &[("MAILBOX_GH_RATE_LIMIT_BACKOFF_MS", "5")],
+    );
+    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+
+    // The rate-limited call is not billed (the fake exits before recording it).
+    assert_eq!(fake.billing("reviews"), vec![200, 304]);
+    assert_eq!(result.publish_count(), 0);
+}
+
+/// Each list has its own tag: one list changing is fetched in full while the
+/// others stay 304, and the change lands on its own edge.
+#[test]
+fn each_list_keeps_its_own_tag() {
+    let fake = FakeGh::new();
+    fake.pr(0, pr_mergeable_ci_success());
+    fake.fixture("issue_comments", 0, "[]");
+    fake.fixture("issue_comments", 1, r#"[{"id":31}]"#);
+
+    let result = run_adapter(&fake, config(3, Value::Null), &[]);
+    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+
+    assert_eq!(fake.billing("issue_comments"), vec![200, 200, 304]);
+    assert_eq!(fake.billing("reviews"), vec![200, 304, 304]);
+    assert_eq!(fake.billing("thread_comments"), vec![200, 304, 304]);
+    assert_eq!(result.edge_count("new_comments"), 1);
+    assert_eq!(result.edge_count("new_reviews"), 0);
 }
