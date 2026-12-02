@@ -365,7 +365,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    use mailbox_protocol::{SlackFilter, SlackFilters, SlackWatch};
+    use mailbox_protocol::{SlackFilter, SlackFilters, SlackWatch, Topic};
 
     use crate::storage::{WatchId, WatchKind, WatchState};
 
@@ -516,6 +516,19 @@ mod tests {
         assert_eq!(config["topic"], "stub.demo");
         assert_eq!(config["interval_ms"], 250);
         assert_eq!(config["count"], 7);
+    }
+
+    /// The property ADR-0036 rests on: every topic the adapter is told to
+    /// publish on is one the host will accept from it.
+    #[test]
+    fn the_host_accepts_every_topic_the_github_pr_config_names() {
+        let watch = github_watch();
+        let resolved = GithubResolver.resolve(&watch).unwrap();
+        let bound = crate::supervisor::bound_topics(&watch).unwrap();
+        for key in ["topic", "push_topic"] {
+            let topic = Topic::parse(resolved.config.value()[key].as_str().unwrap()).unwrap();
+            assert!(bound.contains(&topic), "{key}: {topic:?}");
+        }
     }
 
     #[test]
