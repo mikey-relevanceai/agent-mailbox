@@ -110,6 +110,41 @@ use crate::bus::Bus;
 
 use super::{AdapterConfig, AdapterExit, AdapterHealth, AdapterHost, BaselineSink, HealthCounters};
 
+/// The topics an adapter may publish on (review item C). Never empty: there is
+/// always the entity's own topic, so a binding cannot quietly reject everything.
+/// A `github-pr` adapter also gets its PR's push topic (ADR-0036).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundTopics {
+    primary: Topic,
+    also: Vec<Topic>,
+}
+
+impl BoundTopics {
+    pub fn new(primary: Topic) -> Self {
+        Self {
+            primary,
+            also: Vec::new(),
+        }
+    }
+
+    /// This binding, plus `topic`.
+    pub fn and(mut self, topic: Topic) -> Self {
+        self.also.push(topic);
+        self
+    }
+
+    pub fn contains(&self, topic: &Topic) -> bool {
+        &self.primary == topic || self.also.contains(topic)
+    }
+
+    fn names(&self) -> Vec<&str> {
+        std::iter::once(&self.primary)
+            .chain(&self.also)
+            .map(Topic::as_str)
+            .collect()
+    }
+}
+
 /// Default per-line cap on the child's stdout. A single `Publish` line is a
 /// topic + an opaque body; 1 MiB is generous head room for a real event while
 /// bounding host memory against a newline-less flood. Smaller than the card-06
@@ -451,7 +486,7 @@ impl SubprocessTransport {
         config: AdapterConfig,
         bus: Bus,
         baseline_sink: Arc<dyn BaselineSink>,
-        bound_topics: Vec<Topic>,
+        bound_topics: BoundTopics,
     ) -> Result<Self, HostError> {
         Self::start_inner(
             spec,
@@ -478,7 +513,7 @@ impl SubprocessTransport {
         bus: Bus,
         limits: HostLimits,
         baseline_sink: Option<Arc<dyn BaselineSink>>,
-        bound_topics: Option<Vec<Topic>>,
+        bound_topics: Option<BoundTopics>,
     ) -> Result<Self, HostError> {
         // Serialize the opaque config to ONE line before we spawn, so a bad
         // config value fails fast without leaving a child running.
@@ -800,7 +835,7 @@ async fn forward_stdout(
     max_line: usize,
     health: Arc<HealthCounters>,
     baseline_sink: Option<Arc<dyn BaselineSink>>,
-    bound_topics: Option<Vec<Topic>>,
+    bound_topics: Option<BoundTopics>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line_number = 0usize;
@@ -827,7 +862,7 @@ async fn forward_stdout(
                     &adapter_id,
                     &health,
                     baseline_sink.as_ref(),
-                    bound_topics.as_deref(),
+                    bound_topics.as_ref(),
                 )
                 .await;
             }
@@ -862,7 +897,7 @@ async fn handle_line(
     adapter_id: &AdapterId,
     health: &HealthCounters,
     baseline_sink: Option<&Arc<dyn BaselineSink>>,
-    bound_topics: Option<&[Topic]>,
+    bound_topics: Option<&BoundTopics>,
 ) {
     // A blank line is legal NDJSON padding — skip it silently, uncounted.
     let text = match std::str::from_utf8(bytes) {
@@ -889,11 +924,10 @@ async fn handle_line(
                 && !bound.contains(&publish.topic)
             {
                 health.record_rejected();
-                let expected: Vec<&str> = bound.iter().map(Topic::as_str).collect();
                 warn!(
                     adapter = adapter_id.0.as_str(),
                     line = line_number,
-                    ?expected,
+                    expected = ?bound.names(),
                     got = publish.topic.as_str(),
                     "rejected adapter publish to a foreign topic; skipping"
                 );
@@ -1472,7 +1506,7 @@ mod tests {
             &adapter,
             &health,
             None,
-            Some(std::slice::from_ref(&expected)),
+            Some(&BoundTopics::new(expected.clone())),
         )
         .await;
 
@@ -1503,7 +1537,7 @@ mod tests {
             &adapter,
             &health,
             None,
-            Some(std::slice::from_ref(&expected)),
+            Some(&BoundTopics::new(expected.clone())),
         )
         .await;
 
@@ -1523,7 +1557,7 @@ mod tests {
         let health = HealthCounters::default();
         let adapter = AdapterId("host-id".to_string());
         let pr = GithubPr::new("octocat", "hello-world", 42).unwrap();
-        let bound = [pr.topic(), pr.push_topic()];
+        let bound = BoundTopics::new(pr.topic()).and(pr.push_topic());
         let other = GithubPr::new("victim", "repo", 99).unwrap().push_topic();
 
         for topic in [pr.push_topic(), other] {

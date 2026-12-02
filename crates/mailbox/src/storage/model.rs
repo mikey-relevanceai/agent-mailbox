@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use mailbox_protocol::{Cursor, Event, GithubLogin, Offset, SlackFilters, SlackWatch};
+use mailbox_protocol::{Cursor, Event, GithubLogin, GithubPr, Offset, SlackFilters, SlackWatch};
 // The session identity is shared with the harness, so it lives in the protocol
 // crate (see `mailbox_protocol::session`). Re-exported here so the many existing
 // `mailbox::storage::SessionId` call sites keep working unchanged.
@@ -185,6 +185,24 @@ impl WatchTarget {
             WatchTarget::Slack { watch, .. } => slack_kind(watch),
             WatchTarget::GithubReviewRequests { .. } => WatchKind::GithubReviewRequests,
             WatchTarget::SlackBot { .. } => WatchKind::SlackBot,
+        }
+    }
+
+    /// The PR a `github-pr` watch is for, parsed from its stored columns: the one
+    /// place that turns the flat `owner/repo` + number back into a [`GithubPr`],
+    /// so the topics the adapter is told to publish on and the topics the host
+    /// accepts are derived from the same value (ADR-0036). `None` for another
+    /// kind, or for a stored repo that is not a well-formed `owner/repo`.
+    pub fn github_pr(&self) -> Option<GithubPr> {
+        match self {
+            WatchTarget::GithubPr { repo, pr } => {
+                let (owner, repo) = repo.split_once('/')?;
+                GithubPr::new(owner, repo, *pr).ok()
+            }
+            WatchTarget::Stub { .. }
+            | WatchTarget::Slack { .. }
+            | WatchTarget::GithubReviewRequests { .. }
+            | WatchTarget::SlackBot { .. } => None,
         }
     }
 

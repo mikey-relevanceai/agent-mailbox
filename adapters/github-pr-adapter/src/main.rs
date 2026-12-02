@@ -411,7 +411,10 @@ async fn poll_loop<W: Watcher>(
                         }
                         // Still recorded in the baseline below, so the next
                         // resolver that does send a push topic starts from here.
-                        None => info!(
+                        // A bridge older than this adapter: the edge is lost
+                        // to every session, so it is a warning.
+                        None => warn!(
+                            topic = topic.as_str(),
                             edge = watcher.edge_kind(edge),
                             detail = %watcher.describe(edge),
                             "not published: the config named no topic for this edge"

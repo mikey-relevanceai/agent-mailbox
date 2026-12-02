@@ -28,7 +28,7 @@
 use serde_json::json;
 use tracing::debug;
 
-use mailbox_protocol::{AdapterId, GithubPr, SLACK_BOT_CONFIG_KIND, slack_bot_topic};
+use mailbox_protocol::{AdapterId, SLACK_BOT_CONFIG_KIND, slack_bot_topic};
 
 use crate::host::AdapterConfig;
 use crate::host::subprocess::AdapterSpec;
@@ -188,23 +188,20 @@ impl AdapterResolver for GithubResolver {
                 });
                 Ok(GithubResolver::resolved(watch, config))
             }
-            WatchTarget::GithubPr { repo, pr } => {
-                // The stored `repo` column is `owner/repo`; split it for the
-                // adapter's `gh --repo owner/repo` invocation.
-                let (owner, repo_name) = repo.split_once('/').ok_or_else(|| {
+            WatchTarget::GithubPr { repo, .. } => {
+                // Parsed by the same `github_pr` the supervisor binds the
+                // adapter's topics from, so the two cannot disagree (ADR-0036).
+                let pr = watch.target.github_pr().ok_or_else(|| {
                     ResolveError::Invalid(format!("watch repo {repo:?} is not owner/repo"))
                 })?;
-                let pr_ref = GithubPr::new(owner, repo_name, *pr)
-                    .map_err(|_| ResolveError::Invalid(format!("invalid github repo {repo:?}")))?;
                 let config = json!({
                     "kind": WatchKind::GithubPr.as_str(),
-                    "topic": pr_ref.topic().as_str(),
-                    // Where the adapter publishes head moves (ADR-0036); the
-                    // supervisor binds the adapter to this topic as well.
-                    "push_topic": pr_ref.push_topic().as_str(),
-                    "owner": owner,
-                    "repo": repo_name,
-                    "number": pr,
+                    "topic": pr.topic().as_str(),
+                    // Where the adapter publishes head moves (ADR-0036).
+                    "push_topic": pr.push_topic().as_str(),
+                    "owner": pr.owner(),
+                    "repo": pr.repo(),
+                    "number": pr.number(),
                     "interval_ms": interval_ms(watch),
                 });
                 Ok(GithubResolver::resolved(watch, config))

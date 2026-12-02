@@ -462,7 +462,8 @@ fn compare_link(pr_url: &str, from: &CommitSha, to: &CommitSha) -> String {
 ///
 /// The heart of the adapter. Rules:
 /// - **head** fires when the head commit differs from the one last seen, and it
-///   goes first: a push is often the cause of whatever else this poll sees. A
+///   goes first: a push may be the cause of whatever else this poll sees, so a
+///   reader meets the cause before its effects (ADR-0036). A
 ///   baseline with no head (persisted before ADR-0036) records it silently.
 /// - **merged** fires once, the first poll that observes `MERGED`; the baseline's
 ///   `merged` flag is monotonic so it never re-fires (a restart resumes with it
@@ -1093,9 +1094,10 @@ mod tests {
         assert!(edges.is_empty(), "{edges:?}");
     }
 
-    /// A push resets CI on the new head, usually to pending or to no checks.
-    /// Neither is a CI edge, so the push is the only thing that fires, and it
-    /// goes first when a poll sees it together with another change.
+    /// A push whose new head has CI pending or no checks: neither is a CI edge
+    /// (CI fires only into failure), so the push is the only thing that fires,
+    /// and it goes first when a poll sees it together with another change. A new
+    /// head whose CI has already failed by the poll still fires `ci_failure`.
     #[test]
     fn a_push_that_resets_ci_fires_only_the_push_and_it_goes_first() {
         let base = Baseline::from_observation(&Observation {

@@ -597,6 +597,65 @@ async fn a_resumed_session_restarts_the_adapter_its_end_stopped() {
     supervisor.shutdown().await.unwrap();
 }
 
+/// A push subscription is an ordinary subscription, so a SessionEnd suspends it
+/// and a resume restores it with the rest (ADR-0036, over ADR-0026).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_session_keeps_its_push_wakes() {
+    let (bus, storage, supervisor, _dir) = fresh(StubResolverFixture::interval(20)).await;
+    let watched = pr(27);
+    let s1 = SessionId::new("s1");
+
+    record(
+        &bus,
+        &storage,
+        &supervisor,
+        &watched,
+        Duration::from_secs(60),
+        PushWakes::Wake,
+        s1.clone(),
+    )
+    .await
+    .unwrap();
+    let watch_id = only_watch_id(&storage).await;
+
+    let ended = mailbox::clock::now_millis() - 60_000;
+    storage.end_session(s1.clone(), ended).await.unwrap();
+    supervisor.stop_watch(watch_id).await.unwrap();
+    assert!(
+        storage
+            .session_subscriptions(s1.clone())
+            .await
+            .unwrap()
+            .is_empty(),
+        "ending the session suspended both subscriptions"
+    );
+
+    let resumed = resume_session(&storage, &supervisor, s1.clone())
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            resumed,
+            SessionResumed::Resumed {
+                subscriptions_restored: 2,
+                ..
+            }
+        ),
+        "{resumed:?}"
+    );
+    let subscriptions = storage.session_subscriptions(s1).await.unwrap();
+    assert!(
+        subscriptions.contains(&watched.topic()),
+        "{subscriptions:?}"
+    );
+    assert!(
+        subscriptions.contains(&watched.push_topic()),
+        "{subscriptions:?}"
+    );
+
+    supervisor.shutdown().await.unwrap();
+}
+
 /// A daemon restart while the app was closed leaves the interest in place and the
 /// watch stopped (no live session at reconcile). Nothing was suspended, but the
 /// resume must still start the adapter.

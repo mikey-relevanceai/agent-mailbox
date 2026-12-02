@@ -33,11 +33,10 @@ pub trait Watcher {
         obs: &Self::Observation,
     ) -> (Self::Baseline, Vec<Self::Edge>);
     fn edge_kind(&self, edge: &Self::Edge) -> &'static str;
-    /// Where `edge` is published: the watch's own topic unless a mode says
-    /// otherwise, or `None` when the config named nowhere for it.
-    fn destination<'a>(&'a self, _edge: &Self::Edge, watch_topic: &'a Topic) -> Option<&'a Topic> {
-        Some(watch_topic)
-    }
+    /// Where `edge` is published, or `None` when the config named nowhere for
+    /// it. No default: each mode states its routing, so a new edge that should
+    /// go elsewhere is not sent to the watch topic by omission (ADR-0036).
+    fn destination<'a>(&'a self, edge: &Self::Edge, watch_topic: &'a Topic) -> Option<&'a Topic>;
     fn describe(&self, edge: &Self::Edge) -> String;
     fn body(&self, edge: &Self::Edge) -> Value;
     fn subject(&self, edge: &Self::Edge, obs: &Self::Observation) -> Option<Subject>;
@@ -182,6 +181,11 @@ impl Watcher for ReviewRequestsWatcher {
 
     fn edge_kind(&self, edge: &Self::Edge) -> &'static str {
         edge.kind()
+    }
+
+    /// Every review request goes to the login's one topic.
+    fn destination<'a>(&'a self, _edge: &Self::Edge, watch_topic: &'a Topic) -> Option<&'a Topic> {
+        Some(watch_topic)
     }
 
     fn describe(&self, edge: &Self::Edge) -> String {

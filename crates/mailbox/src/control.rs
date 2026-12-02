@@ -1073,6 +1073,28 @@ mod tests {
     }
 
     #[test]
+    fn a_cli_that_predates_push_wakes_asks_for_none() {
+        let old = r#"{"version":1,"op":"watch","session":"s",
+            "target":{"owner":"o","repo":"r","number":7},"interval_secs":60}"#;
+        match decode_frame::<Request>(old).unwrap() {
+            Request::Watch { pushes, .. } => assert_eq!(pushes, PushWakes::Ignore),
+            other => panic!("expected Watch, got {other:?}"),
+        }
+    }
+
+    /// The CLI's `unapplied_push` relies on this: an old daemon's reply has
+    /// no `push_topic`, which reads as "did not subscribe you to pushes".
+    #[test]
+    fn a_reply_from_a_daemon_that_predates_push_wakes_names_no_push_topic() {
+        let old = r#"{"version":1,"result":"watched","topic":"github.pr.o/r#7",
+            "interest":1,"subscribe":{"state":"already_subscribed"}}"#;
+        match decode_frame::<Response>(old).unwrap() {
+            Response::Watched { push_topic, .. } => assert_eq!(push_topic, None),
+            other => panic!("expected Watched, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn response_round_trips_and_carries_version() {
         let resp = Response::Watched {
             topic: Topic::parse("github.pr.o/r#1").unwrap(),

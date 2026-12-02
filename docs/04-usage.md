@@ -587,9 +587,9 @@ Add global `--json` for machine-readable stdout.
 
 ### Push wakes
 
-A `github-pr` watch does not wake you when the PR's head moves, because the session
-watching a PR is usually the one that pushed to it. A reviewer that needs to know
-(say, to re-check files it marked viewed) asks for it:
+A `github-pr` watch does not wake you when the PR's head moves unless you ask: a
+session watching its own PR learns nothing from its own push. A reviewer that needs
+to know (say, to re-check files it marked viewed) asks for it:
 
 ```bash
 mailbox watch github-pr owner/repo#42 --push
@@ -599,9 +599,11 @@ Each poll in which the head moved (new commits, a force-push, or several pushes
 since the last poll) publishes one `head_changed` event. Its body carries
 `previous_head` and `head` as full SHAs. Its subject reads
 `pushed: c434be7 → 0805608` and links to
-`https://github.com/owner/repo/compare/<old>..<new>`, which shows what changed and
-still works after a force-push. Commit messages and the changed paths are not in
-it; read them with `gh`.
+`https://github.com/owner/repo/compare/<old>..<new>`. That view still loaded after a
+force-push where the PR's own files view 404ed (measured once, on a public PR; see
+the ADR). It also shows anything merged in from the base branch between the two
+heads. Commit messages and the changed paths are not in the event; read them with
+`gh`.
 
 How it works ([ADR-0036](adr/0036-pushes-wake-only-sessions-that-ask.md)): the
 poller always publishes head moves, on the PR's push topic

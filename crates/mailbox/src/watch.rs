@@ -94,8 +94,9 @@ fn describe_filters(filters: &SlackFilters) -> String {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PushWakes {
-    /// Not woken by pushes. The default, because the session watching a PR is
-    /// most often its author's, which made the push itself.
+    /// Not woken by pushes. The default: a session that pushed to the PR it
+    /// watches learns nothing from its own push, and 16 of 27 watched PRs were
+    /// the `gh` user's own on 2026-12-03 (measured; who held each was not).
     #[default]
     Ignore,
     /// Woken by every push, force-pushes included.
@@ -235,6 +236,7 @@ pub async fn record(
     let recorded =
         record_watch(bus, storage, supervisor, spec, pr.topic(), session.clone()).await?;
     let push_topic = pr.push_topic();
+    let session_id = session.as_str().to_owned();
     let push_topic = match pushes {
         PushWakes::Wake => {
             subscribe_one(bus, session, &push_topic).await?;
@@ -247,6 +249,7 @@ pub async fn record(
         }
     };
     info!(
+        session = session_id.as_str(),
         topic = recorded.topic.as_str(),
         pushes = ?pushes,
         "set the session's push wakes"

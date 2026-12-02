@@ -77,11 +77,11 @@ use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
 
 use mailbox_protocol::SessionId;
-use mailbox_protocol::{GithubPr, Topic, slack_bot_topic, stub_topic};
+use mailbox_protocol::{Topic, slack_bot_topic, stub_topic};
 
 use crate::bus::Bus;
 use crate::clock::now_millis;
-use crate::host::subprocess::{AdapterSpec, SubprocessTransport};
+use crate::host::subprocess::{AdapterSpec, BoundTopics, SubprocessTransport};
 use crate::host::{AdapterConfig, AdapterExit, AdapterHost, BaselineSink};
 use crate::storage::{
     Pid, Storage, StorageError, Watch, WatchId, WatchKind, WatchState, WatchTarget,
@@ -440,10 +440,7 @@ pub async fn reconcile_startup(
 /// well-formed `owner/repo`.
 pub fn topic_for_watch(watch: &Watch) -> Option<Topic> {
     match &watch.target {
-        WatchTarget::GithubPr { repo, pr } => {
-            let (owner, repo) = repo.split_once('/')?;
-            GithubPr::new(owner, repo, *pr).ok().map(|pr| pr.topic())
-        }
+        WatchTarget::GithubPr { .. } => watch.target.github_pr().map(|pr| pr.topic()),
         WatchTarget::Stub { label, .. } => stub_topic(label).ok(),
         WatchTarget::Slack { watch, .. } => Some(watch.topic()),
         WatchTarget::GithubReviewRequests { login } => Some(login.review_requests_topic()),
@@ -454,17 +451,14 @@ pub fn topic_for_watch(watch: &Watch) -> Option<Topic> {
 /// Every topic a watch's adapter may publish on: its [`topic_for_watch`], plus,
 /// for a `github-pr` watch, the PR's push topic (ADR-0036). The host rejects a
 /// publish anywhere else. `None` exactly when [`topic_for_watch`] is.
-pub fn bound_topics(watch: &Watch) -> Option<Vec<Topic>> {
+pub fn bound_topics(watch: &Watch) -> Option<BoundTopics> {
+    let bound = BoundTopics::new(topic_for_watch(watch)?);
     match &watch.target {
-        WatchTarget::GithubPr { repo, pr } => {
-            let (owner, repo) = repo.split_once('/')?;
-            let pr = GithubPr::new(owner, repo, *pr).ok()?;
-            Some(vec![pr.topic(), pr.push_topic()])
-        }
+        WatchTarget::GithubPr { .. } => Some(bound.and(watch.target.github_pr()?.push_topic())),
         WatchTarget::Stub { .. }
         | WatchTarget::Slack { .. }
         | WatchTarget::GithubReviewRequests { .. }
-        | WatchTarget::SlackBot { .. } => topic_for_watch(watch).map(|topic| vec![topic]),
+        | WatchTarget::SlackBot { .. } => Some(bound),
     }
 }
 
@@ -1300,6 +1294,8 @@ async fn monitor_adapter(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::{WatchId, WatchState};
+    use mailbox_protocol::GithubPr;
     use serde_json::json;
 
     #[test]
@@ -1321,6 +1317,50 @@ mod tests {
         let config = AdapterConfig::new(json!({ "topic": "t" }));
         let injected = inject_baseline(config, None);
         assert_eq!(injected.value()["baseline"], Value::Null);
+    }
+
+    fn watch_of(target: WatchTarget) -> Watch {
+        Watch {
+            id: WatchId::new(1),
+            target,
+            interval: Duration::from_secs(60),
+            state: WatchState::Desired,
+        }
+    }
+
+    /// The host's allow-list and the resolver's config both come from
+    /// `WatchTarget::github_pr`; this pins what that list is (ADR-0036).
+    #[test]
+    fn a_github_pr_adapter_is_bound_to_its_pr_topic_and_push_topic_only() {
+        let pr = GithubPr::new("acme", "widget", 7).unwrap();
+        let bound = bound_topics(&watch_of(WatchTarget::GithubPr {
+            repo: "acme/widget".into(),
+            pr: 7,
+        }))
+        .unwrap();
+        assert_eq!(bound, BoundTopics::new(pr.topic()).and(pr.push_topic()));
+        let other = GithubPr::new("acme", "widget", 8).unwrap();
+        assert!(!bound.contains(&other.push_topic()), "another PR's pushes");
+    }
+
+    #[test]
+    fn a_github_pr_watch_with_a_malformed_repo_binds_nothing() {
+        let watch = watch_of(WatchTarget::GithubPr {
+            repo: "no-slash".into(),
+            pr: 7,
+        });
+        assert_eq!(bound_topics(&watch), None);
+        assert_eq!(topic_for_watch(&watch), None);
+    }
+
+    #[test]
+    fn every_other_kind_is_bound_to_its_one_topic() {
+        let stub = watch_of(WatchTarget::Stub {
+            label: "demo".into(),
+            count: 0,
+        });
+        let topic = topic_for_watch(&stub).unwrap();
+        assert_eq!(bound_topics(&stub), Some(BoundTopics::new(topic)));
     }
 
     #[test]

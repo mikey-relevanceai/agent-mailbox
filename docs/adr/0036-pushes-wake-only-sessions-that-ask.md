@@ -11,7 +11,8 @@
 
 Mikey's PR inbox reviewer agent briefs his review requests and marks the files that
 don't need him as viewed. When the author pushes, GitHub drops the viewed mark on
-every file the push touched, and new files arrive unviewed. Nothing told the
+every file the push touched, and new files arrive unviewed (the reviewer's report;
+not checked against GitHub's documentation here). Nothing told the
 reviewer that the PR had moved. Until this ADR, a `github-pr` watch woke on a merge,
 a conflict, a new review, review thread or comment, and CI going red. A push that
 stayed green woke nobody.
@@ -34,8 +35,9 @@ should not (inferred).
 **Who is watching.** On 2026-12-03, 27 `github-pr` watches were running, each with
 an interest of 1 (measured, `mailbox status`). 16 of the 27 PRs were authored by
 the login `gh` runs as, which is Mikey's (measured with one GraphQL query). Which
-session holds each interest was not measured. That the watching session is usually
-the author's agent is inferred: it is the session that opened the PR. For those
+session holds each interest was not measured. That the watching session of an
+author's PR is the author's agent is inferred: it is the session that opened the
+PR. For those
 sessions, a push wake reports the push the session just made. That costs a turn,
 and it cannot loop, because a push wake does not cause a push.
 
@@ -101,9 +103,12 @@ author's agent watching without it, and the reviewer watching with it.
    which the adapter already treats as "re-baseline on the first poll".
 
 6. **Ordering and CI.** Within a poll, `head_changed` is published first, since a
-   push is often the cause of whatever else that poll sees. A push usually resets CI
-   on the new head to pending or to no checks. Neither is a CI edge (CI fires only
-   into failure), so a push cannot produce a CI event. The CI rules are unchanged.
+   push may be the cause of whatever else that poll sees, and a reader should meet
+   the cause first. A new head whose CI is pending or has no checks yet is not a CI
+   edge (CI fires only into failure), so the reset a push causes fires nothing on
+   its own. A new head whose CI has already failed by the next poll does fire
+   `ci_failure`, after `head_changed`. The CI rules are unchanged. (How often a push
+   leaves CI pending at the next poll was not measured.)
 
 ## Consequences
 
@@ -116,7 +121,9 @@ author's agent watching without it, and the reviewer watching with it.
   be negligible next to the event log's other traffic; not measured).
 - **Restarts, give-ups and the sweep's retry** all respawn the adapter with the last
   persisted baseline injected (design/01, ADR-0011). That baseline carries the head,
-  so a respawned adapter does not see its first poll as a push. A push during an
+  so a respawned adapter does not see its first poll as a push (unit-tested by
+  `the_head_survives_a_persist_and_reload`; the supervisor's injection is the
+  existing design/01 path). A push during an
   outage is reported when polling resumes, as one edge from the last head seen. The
   existing at-least-once window applies: an adapter killed between publishing the
   edge and persisting the baseline publishes the same push again on restart.
@@ -131,7 +138,8 @@ author's agent watching without it, and the reviewer watching with it.
   are far shorter than that, so no real PR is affected (inferred from GitHub's
   100-character name limits).
 - A push that moves the head and then moves it back before the next poll is not
-  seen. Nothing changed between the two polls the adapter can compare.
+  seen. Nothing changed between the two polls the adapter can compare (by design;
+  not exercised end to end).
 - The compare view between two heads also shows changes merged in from the base
   branch, if the author merged or rebased onto it. That is what changed between
   the two heads, so the reviewer may have more to re-check than the author's own
