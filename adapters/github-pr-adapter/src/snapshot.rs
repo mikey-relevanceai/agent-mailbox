@@ -25,10 +25,67 @@
 //! the prior max). It also keeps the baseline tiny (one integer per signal),
 //! unlike a seen-id *set* which would grow unbounded or, if capped, silently
 //! re-fire old items that rotated out.
+//!
+//! # The head is a level, not a cursor (ADR-0036)
+//!
+//! The PR's head commit is remembered as the SHA last seen, and any difference
+//! is a push. It cannot be a cursor because a force-push can move the head to
+//! any commit, including an older one. A poll sees only the head now, so several
+//! pushes between two polls are one edge from the old head to the newest.
 
 use mailbox_protocol::Subject;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+/// A commit SHA as GitHub reports it: 40 lowercase hex digits, or 64 in a
+/// SHA-256 repository. Parsed, so a head that drives an edge and lands in a
+/// subject link can only ever be hex.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct CommitSha(String);
+
+/// A string that is not a full commit SHA.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("not a full commit SHA: {0:?}")]
+pub struct NotACommitSha(String);
+
+impl CommitSha {
+    pub fn parse(raw: &str) -> Result<Self, NotACommitSha> {
+        let hex = raw
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
+        if hex && matches!(raw.len(), 40 | 64) {
+            Ok(Self(raw.to_string()))
+        } else {
+            Err(NotACommitSha(raw.to_string()))
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The 7-character abbreviation GitHub shows. Enough for a person or an
+    /// agent to tell two commits apart in a one-line subject; the body carries
+    /// the full SHA.
+    pub fn short(&self) -> &str {
+        &self.0[..7]
+    }
+}
+
+impl TryFrom<String> for CommitSha {
+    type Error = NotACommitSha;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
+impl From<CommitSha> for String {
+    fn from(sha: CommitSha) -> Self {
+        sha.0
+    }
+}
 
 /// Hard cap on the number of failed-check names carried in a baseline / CI event
 /// (review item F): a pathological PR with thousands of checks must not grow the
@@ -166,6 +223,11 @@ pub struct Baseline {
     /// *newly* failed ones. Bounded to [`MAX_FAILED_CHECKS`].
     #[serde(default)]
     pub failed_checks: Vec<String>,
+    /// The PR's head commit last seen (ADR-0036). `None` only in a baseline
+    /// persisted before the head was tracked: the next poll records the head
+    /// and fires nothing, because which push it missed is unknowable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<CommitSha>,
 }
 
 impl Baseline {
@@ -181,6 +243,7 @@ impl Baseline {
             max_comment_id: obs.max_comment_id,
             ci: obs.ci,
             failed_checks: capped(names(&obs.failed_checks)),
+            head: Some(obs.head.clone()),
         }
     }
 }
@@ -210,6 +273,9 @@ pub struct Observation {
     pub max_comment_id: u64,
     pub ci: CiRollup,
     pub failed_checks: Vec<FailedCheck>,
+    /// The PR's head commit (`headRefOid`). Required, like every signal that
+    /// drives an edge: a poll that cannot read it is skipped, never read as a push.
+    pub head: CommitSha,
     /// The PR's own URL, as GitHub reports it — the base every subject link is
     /// built on.
     ///
@@ -224,6 +290,10 @@ pub struct Observation {
 /// published event; the bodies are small opaque content (never a full gh dump).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Edge {
+    /// The PR's head commit moved: new commits, a force-push, or both, since
+    /// the last poll (ADR-0036). Published on the PR's push topic, not its main
+    /// one, so only a session that asked for pushes is woken by it.
+    HeadChanged { from: CommitSha, to: CommitSha },
     /// The PR was merged (observed `MERGED` for the first time). Terminal: fires
     /// exactly once, never re-fires from a restart, and is not undone.
     Merged,
@@ -250,6 +320,7 @@ impl Edge {
     /// in logs).
     pub fn kind(&self) -> &'static str {
         match self {
+            Edge::HeadChanged { .. } => "head_changed",
             Edge::Merged => "pr_merged",
             Edge::Conflicting => "mergeable_conflicting",
             Edge::NewReviews { .. } => "new_reviews",
@@ -263,6 +334,9 @@ impl Edge {
     /// per-edge `info!` log (review item J) without dumping gh JSON.
     pub fn describe(&self) -> String {
         match self {
+            Edge::HeadChanged { from, to } => {
+                format!("head {}→{}", from.as_str(), to.as_str())
+            }
             Edge::Merged => "pr merged".to_string(),
             Edge::Conflicting => "mergeable→conflicting".to_string(),
             Edge::NewReviews { from, to } => format!("reviews max id {from}→{to}"),
@@ -293,6 +367,10 @@ impl Edge {
         // append to and the subject goes out link-less.
         let anchored = |fragment: String| pr_url.map(|url| format!("{url}{fragment}"));
         let (text, link) = match self {
+            Edge::HeadChanged { from, to } => (
+                format!("pushed: {} → {}", from.short(), to.short()),
+                pr_url.map(|url| compare_link(url, from, to)),
+            ),
             Edge::Merged => ("PR merged".to_string(), pr_url.map(str::to_string)),
             Edge::Conflicting => (
                 "now conflicts with the base branch".to_string(),
@@ -333,6 +411,10 @@ impl Edge {
             .as_object_mut()
             .expect("json! object literal is always an object");
         match self {
+            Edge::HeadChanged { from, to } => {
+                object.insert("previous_head".to_string(), json!(from.as_str()));
+                object.insert("head".to_string(), json!(to.as_str()));
+            }
             Edge::Merged | Edge::Conflicting => {}
             Edge::NewReviews { from, to }
             | Edge::NewReviewThreads { from, to }
@@ -353,9 +435,35 @@ impl Edge {
     }
 }
 
+/// Where to read what a push changed: the repository's compare view between
+/// the two heads, `<repo>/compare/<from>..<to>`.
+///
+/// Not the PR's own `files/<from>..<to>` view. After a force-push the old head
+/// is no longer one of the PR's commits, and GitHub answers that view with a 404
+/// "Commit range not found" (measured, 2026-12-03). The compare view answers
+/// both a fast-forward and a force-push, and it is where GitHub's own
+/// "force-pushed … Compare" link goes.
+///
+/// The repository URL is the PR's URL without its `/pull/<n>`, so an enterprise
+/// host stays right. A PR URL not shaped like that gets the PR's files tab: it
+/// still shows the files, just not only the ones this push touched.
+fn compare_link(pr_url: &str, from: &CommitSha, to: &CommitSha) -> String {
+    match pr_url.rsplit_once("/pull/") {
+        Some((repo_url, number))
+            if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            format!("{repo_url}/compare/{}..{}", from.as_str(), to.as_str())
+        }
+        _ => format!("{pr_url}/files"),
+    }
+}
+
 /// Fold `obs` into `prior`, returning the new baseline plus the edges that fired.
 ///
 /// The heart of the adapter. Rules:
+/// - **head** fires when the head commit differs from the one last seen, and it
+///   goes first: a push is often the cause of whatever else this poll sees. A
+///   baseline with no head (persisted before ADR-0036) records it silently.
 /// - **merged** fires once, the first poll that observes `MERGED`; the baseline's
 ///   `merged` flag is monotonic so it never re-fires (a restart resumes with it
 ///   set).
@@ -369,6 +477,15 @@ impl Edge {
 ///   already failing — never on a transition to pending/success (review item H).
 pub fn apply(prior: &Baseline, obs: &Observation) -> (Baseline, Vec<Edge>) {
     let mut edges = Vec::new();
+
+    if let Some(from) = &prior.head
+        && from != &obs.head
+    {
+        edges.push(Edge::HeadChanged {
+            from: from.clone(),
+            to: obs.head.clone(),
+        });
+    }
 
     // Merged: terminal and monotonic — fire once on the first MERGED observation,
     // then latch so a restart from this baseline never re-fires it.
@@ -417,6 +534,7 @@ pub fn apply(prior: &Baseline, obs: &Observation) -> (Baseline, Vec<Edge>) {
         max_comment_id,
         ci: obs.ci,
         failed_checks: capped(names(&obs.failed_checks)),
+        head: Some(obs.head.clone()),
     };
     (new, edges)
 }
@@ -478,6 +596,14 @@ mod tests {
     /// `gh pr view --json url` reports.
     const PR_URL: &str = "https://github.com/acme/web/pull/42";
 
+    /// Two heads, standing in for what `gh pr view --json headRefOid` reports.
+    const HEAD_A: &str = "c434be7caa0000000000000000000000000000aa";
+    const HEAD_B: &str = "080560882b0000000000000000000000000000bb";
+
+    fn sha(raw: &str) -> CommitSha {
+        CommitSha::parse(raw).unwrap()
+    }
+
     fn obs(mergeable: MergeableObserved, max_review_id: u64, ci: CiRollup) -> Observation {
         Observation {
             state: PrStateObserved::Open,
@@ -487,6 +613,7 @@ mod tests {
             max_comment_id: 0,
             ci,
             failed_checks: Vec::new(),
+            head: sha(HEAD_A),
             pr_url: Some(PR_URL.to_string()),
         }
     }
@@ -869,6 +996,7 @@ mod tests {
             max_comment_id: 77,
             ci: CiRollup::Failure,
             failed_checks: vec!["build".to_string(), "lint".to_string()],
+            head: Some(sha(HEAD_A)),
         };
         let json = serde_json::to_value(&base).unwrap();
         let back: Baseline = serde_json::from_value(json).unwrap();
@@ -889,5 +1017,186 @@ mod tests {
         assert!(!base.merged, "a missing merged field defaults to false");
         let (_b, edges) = apply(&base, &obs_state(PrStateObserved::Merged));
         assert_eq!(edges, vec![Edge::Merged]);
+    }
+
+    /// Observed with `head`, everything else as `obs` builds it.
+    fn obs_head(head: &str) -> Observation {
+        Observation {
+            head: sha(head),
+            ..obs(MergeableObserved::Mergeable, 0, CiRollup::None)
+        }
+    }
+
+    #[test]
+    fn a_moved_head_fires_once_with_both_shas() {
+        let base = Baseline::from_observation(&obs_head(HEAD_A));
+        assert_eq!(base.head, Some(sha(HEAD_A)));
+
+        let (base, edges) = apply(&base, &obs_head(HEAD_B));
+        assert_eq!(
+            edges,
+            vec![Edge::HeadChanged {
+                from: sha(HEAD_A),
+                to: sha(HEAD_B),
+            }]
+        );
+        assert_eq!(base.head, Some(sha(HEAD_B)));
+
+        let (_b, edges) = apply(&base, &obs_head(HEAD_B));
+        assert!(edges.is_empty(), "an unmoved head is not a push");
+    }
+
+    /// A force-push can put the head on an older commit, so the head is compared
+    /// for equality, never ordered. Moving back to a SHA seen before is a push.
+    #[test]
+    fn a_head_moved_back_to_an_earlier_commit_is_a_push() {
+        let base = Baseline::from_observation(&obs_head(HEAD_B));
+        let (_b, edges) = apply(&base, &obs_head(HEAD_A));
+        assert_eq!(
+            edges,
+            vec![Edge::HeadChanged {
+                from: sha(HEAD_B),
+                to: sha(HEAD_A),
+            }]
+        );
+    }
+
+    /// A baseline persisted before the head was tracked has none. Its first poll
+    /// after the upgrade cannot know whether the head moved, so it records the
+    /// head and fires nothing; the push after that fires.
+    #[test]
+    fn a_baseline_from_before_heads_records_the_head_silently() {
+        let legacy: Baseline = serde_json::from_value(json!({
+            "mergeable": "mergeable",
+            "max_review_id": 0,
+            "ci": "none"
+        }))
+        .unwrap();
+        assert_eq!(legacy.head, None);
+
+        let (base, edges) = apply(&legacy, &obs_head(HEAD_A));
+        assert!(edges.is_empty(), "{edges:?}");
+        assert_eq!(base.head, Some(sha(HEAD_A)));
+
+        let (_b, edges) = apply(&base, &obs_head(HEAD_B));
+        assert_eq!(edges.len(), 1);
+    }
+
+    /// The baseline a restart, a give-up or the sweep's retry injects carries the
+    /// head, so a respawned adapter does not see its first poll as a push.
+    #[test]
+    fn the_head_survives_a_persist_and_reload() {
+        let base = Baseline::from_observation(&obs_head(HEAD_B));
+        let reloaded: Baseline =
+            serde_json::from_value(serde_json::to_value(&base).unwrap()).unwrap();
+        let (_b, edges) = apply(&reloaded, &obs_head(HEAD_B));
+        assert!(edges.is_empty(), "{edges:?}");
+    }
+
+    /// A push resets CI on the new head, usually to pending or to no checks.
+    /// Neither is a CI edge, so the push is the only thing that fires, and it
+    /// goes first when a poll sees it together with another change.
+    #[test]
+    fn a_push_that_resets_ci_fires_only_the_push_and_it_goes_first() {
+        let base = Baseline::from_observation(&Observation {
+            head: sha(HEAD_A),
+            failed_checks: checks(&["build"]),
+            ..obs(MergeableObserved::Mergeable, 0, CiRollup::Failure)
+        });
+        let (base, edges) = apply(
+            &base,
+            &Observation {
+                head: sha(HEAD_B),
+                ..obs(MergeableObserved::Mergeable, 0, CiRollup::Pending)
+            },
+        );
+        assert_eq!(
+            edges,
+            vec![Edge::HeadChanged {
+                from: sha(HEAD_A),
+                to: sha(HEAD_B),
+            }]
+        );
+
+        let (_b, edges) = apply(
+            &base,
+            &Observation {
+                head: sha(HEAD_A),
+                ..obs(MergeableObserved::Conflicting, 0, CiRollup::None)
+            },
+        );
+        assert_eq!(
+            edges,
+            vec![
+                Edge::HeadChanged {
+                    from: sha(HEAD_B),
+                    to: sha(HEAD_A),
+                },
+                Edge::Conflicting,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_push_names_both_heads_and_links_to_the_compare_view() {
+        let edge = Edge::HeadChanged {
+            from: sha(HEAD_A),
+            to: sha(HEAD_B),
+        };
+        let subject = edge.subject(Some(PR_URL)).unwrap();
+        assert_eq!(subject.text(), "pushed: c434be7 → 0805608");
+        assert_eq!(
+            subject.link(),
+            Some(format!("https://github.com/acme/web/compare/{HEAD_A}..{HEAD_B}").as_str())
+        );
+
+        let body = edge.body("acme/web", 42);
+        assert_eq!(body["edge"], "head_changed");
+        assert_eq!(body["previous_head"], HEAD_A);
+        assert_eq!(body["head"], HEAD_B);
+    }
+
+    /// An enterprise host keeps its own host; a URL that is not `…/pull/<n>`
+    /// falls back to the PR's files tab rather than a guessed compare URL.
+    #[test]
+    fn the_compare_link_follows_the_host_and_falls_back_to_the_files_tab() {
+        let (a, b) = (sha(HEAD_A), sha(HEAD_B));
+        assert_eq!(
+            compare_link("https://ghe.example.com/acme/web/pull/42", &a, &b),
+            format!("https://ghe.example.com/acme/web/compare/{HEAD_A}..{HEAD_B}")
+        );
+        assert_eq!(
+            compare_link("https://ghe.example.com/acme/web/pulls", &a, &b),
+            "https://ghe.example.com/acme/web/pulls/files"
+        );
+        assert_eq!(
+            Edge::HeadChanged { from: a, to: b }
+                .subject(None)
+                .unwrap()
+                .link(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_commit_sha_is_full_lowercase_hex() {
+        assert!(CommitSha::parse(HEAD_A).is_ok());
+        assert!(
+            CommitSha::parse(&"a".repeat(64)).is_ok(),
+            "SHA-256 repository"
+        );
+        for bad in [
+            "",
+            "c434be7",
+            &HEAD_A.to_uppercase(),
+            &format!("{}g", &HEAD_A[..39]),
+            &format!("{HEAD_A}a"),
+        ] {
+            assert!(CommitSha::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(
+            serde_json::from_value::<Baseline>(json!({ "head": "not-a-sha" })).is_err(),
+            "a corrupt stored head fails the baseline rather than becoming a push"
+        );
     }
 }

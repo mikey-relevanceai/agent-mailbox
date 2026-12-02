@@ -43,7 +43,9 @@ use mailbox::supervisor::{
     AdapterResolver, ResolveError, ResolvedAdapter, RestartPolicy, Supervisor, reconcile_startup,
     topic_for_watch,
 };
-use mailbox::watch::{SessionResumed, drop_interest, record, record_slack, resume_session};
+use mailbox::watch::{
+    PushWakes, SessionResumed, drop_interest, record, record_slack, resume_session,
+};
 use mailbox_protocol::{AdapterId, GithubPr, SlackFilter, SlackFilters, SlackWatch, Topic};
 use serde_json::json;
 use tempfile::TempDir;
@@ -381,6 +383,7 @@ async fn ac1_two_sessions_one_child_both_receive_events() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -392,6 +395,7 @@ async fn ac1_two_sessions_one_child_both_receive_events() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s2.clone(),
     )
     .await
@@ -450,6 +454,7 @@ async fn ac2_ac3_child_survives_first_leaver_then_dies_with_last() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -460,6 +465,7 @@ async fn ac2_ac3_child_survives_first_leaver_then_dies_with_last() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s2.clone(),
     )
     .await
@@ -542,6 +548,7 @@ async fn a_resumed_session_restarts_the_adapter_its_end_stopped() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -604,6 +611,7 @@ async fn a_resume_starts_a_watch_the_startup_reconcile_stopped() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -648,6 +656,7 @@ async fn a_resume_moments_after_the_end_is_refused_and_starts_nothing() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -687,6 +696,7 @@ async fn a_resume_whose_watch_cannot_start_still_reports_what_it_restored() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -729,6 +739,7 @@ async fn ac4_crash_with_interest_restarts_once() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -796,6 +807,7 @@ async fn respawn_stops_the_old_adapter_before_starting_the_new_one() {
         &supervisor,
         &pr(7),
         Duration::from_secs(60),
+        PushWakes::Ignore,
         SessionId::new("s1"),
     )
     .await
@@ -841,6 +853,7 @@ async fn respawn_with_nothing_running_starts_the_adapter() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -921,6 +934,7 @@ async fn ac4_repeated_crash_gives_up_and_wakes_nobody() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1,
     )
     .await
@@ -975,6 +989,7 @@ async fn clean_finite_exit_is_terminal_not_restarted() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1,
     )
     .await
@@ -1368,6 +1383,7 @@ async fn ttl_sweeper_drops_stale_interest_and_stops_adapter() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -1431,6 +1447,7 @@ async fn ttl_sweeper_spares_a_live_session_however_stale_its_last_seen() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -1516,6 +1533,7 @@ async fn unwatch_during_backoff_ends_stopped_no_restart() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -1578,6 +1596,7 @@ async fn repeated_start_failures_give_up() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1,
     )
     .await
@@ -1625,6 +1644,7 @@ async fn sweep_retries_a_failed_watch_whose_session_is_alive() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -1686,6 +1706,7 @@ async fn sweep_does_not_retry_a_failed_watch_of_a_dead_session() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1,
     )
     .await
@@ -1739,6 +1760,7 @@ async fn a_watch_that_keeps_failing_wakes_nobody_however_often_the_sweep_retries
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -1819,6 +1841,7 @@ async fn a_flapping_watch_publishes_nothing_about_failing_or_recovering() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -1898,6 +1921,7 @@ async fn running_pid_none_implies_state_not_running() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1.clone(),
     )
     .await
@@ -1968,6 +1992,7 @@ async fn shutdown_during_backoff_spawns_nothing() {
         &supervisor,
         &watched,
         Duration::from_secs(60),
+        PushWakes::Ignore,
         s1,
     )
     .await

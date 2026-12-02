@@ -45,7 +45,9 @@ use mailbox_protocol::{
 use mailbox::storage::{
     HistoryEntry, SessionId, SubscribeKind, SubscribeOutcome, TopicSummary, WatchKind, WatchState,
 };
-use mailbox::watch::{SessionResumed, SessionStatusView, StatusView, UnwatchOutcome, WatchEntry};
+use mailbox::watch::{
+    PushWakes, SessionResumed, SessionStatusView, StatusView, UnwatchOutcome, WatchEntry,
+};
 
 /// A one-shot request from a CLI client to the `serve` daemon.
 ///
@@ -95,6 +97,11 @@ pub enum Request {
         session: SessionId,
         target: GithubPrTarget,
         interval_secs: u64,
+        /// Whether this session is also woken by the PR's pushes (ADR-0036).
+        /// Defaulted so a frame from a CLI that predates `--push` still decodes,
+        /// as a watch that ignores them.
+        #[serde(default, skip_serializing_if = "is_ignore")]
+        pushes: PushWakes,
     },
     /// Drop `session`'s interest in a GitHub PR watch and unsubscribe it.
     Unwatch {
@@ -237,6 +244,10 @@ pub enum Request {
     ResumeSession { session: SessionId },
 }
 
+fn is_ignore(pushes: &PushWakes) -> bool {
+    *pushes == PushWakes::Ignore
+}
+
 /// Identity of a GitHub PR to watch/unwatch. Only `github-pr` exists for the MVP;
 /// modelled as its own struct so a second watch kind is an additive change rather
 /// than an overloaded string. The daemon validates it into a
@@ -285,6 +296,11 @@ pub enum Response {
         /// with `None` here. `None` too for a kind that has no filters.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         skip: Option<SlackFilters>,
+        /// The push topic the session is now subscribed to (ADR-0036), so the
+        /// CLI can tell a daemon that subscribed it from one too old to know
+        /// `pushes`, which ignores the field and replies without this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        push_topic: Option<Topic>,
     },
     /// A watch interest op completed; `outcome` distinguishes "dropped" from
     /// "no such watch". The topic was unsubscribed either way.
@@ -839,6 +855,17 @@ mod tests {
                 number: 7,
             },
             interval_secs: 60,
+            pushes: PushWakes::Ignore,
+        });
+        round_trip_request(Request::Watch {
+            session: SessionId::new("s1"),
+            target: GithubPrTarget {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+                number: 7,
+            },
+            interval_secs: 60,
+            pushes: PushWakes::Wake,
         });
         round_trip_request(Request::WatchReviewRequests {
             session: SessionId::new("s1"),
@@ -1054,6 +1081,7 @@ mod tests {
                 baseline: Some(Offset(4)),
             },
             skip: None,
+            push_topic: Some(Topic::parse("github.pr-push.o/r#1").unwrap()),
         };
         let line = encode_frame(&resp).unwrap();
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();

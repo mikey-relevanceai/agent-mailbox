@@ -14,6 +14,11 @@
 //! e.g.  github.pr.octocat/hello-world#42
 //! ```
 //!
+//! Each PR also has a **push topic**, `github.pr-push.<owner>/<repo>#<number>`
+//! ([`GithubPr::push_topic`]). The PR's adapter publishes head moves there rather
+//! than on the PR topic, so a session hears about pushes only if it subscribed to
+//! them (ADR-0036).
+//!
 //! This is deliberately a *parsed* type ([`GithubPr`]), not a stringly
 //! convention: constructing a topic and parsing one back go through one place,
 //! so the format cannot drift between producers and consumers (parse, don't
@@ -43,6 +48,11 @@ const MAX_TOPIC_LEN: usize = 512;
 
 /// Prefix shared by every GitHub pull-request topic.
 const GITHUB_PR_PREFIX: &str = "github.pr.";
+
+/// Prefix shared by every GitHub pull-request push topic (ADR-0036). Not
+/// `github.pr.push.…`: that would start with [`GITHUB_PR_PREFIX`], and a PR
+/// topic would then have to be told apart from a push topic by what follows it.
+const GITHUB_PR_PUSH_PREFIX: &str = "github.pr-push.";
 
 /// Prefix shared by every stub-adapter topic (`stub.<label>`).
 const STUB_PREFIX: &str = "stub.";
@@ -256,6 +266,9 @@ impl GithubPr {
         // topic-length bound, and `topic()`'s `expect` would later panic on a
         // value this constructor called `Ok`.
         Topic::parse(pr.canonical())?;
+        // The push topic is longer, so it is the one that can hit the length
+        // bound; checking it here keeps `push_topic()` infallible too.
+        Topic::parse(pr.push_canonical())?;
         Ok(pr)
     }
 
@@ -281,11 +294,28 @@ impl GithubPr {
         Topic::parse(self.canonical()).expect("canonical github.pr topic is always a valid topic")
     }
 
+    /// The topic this PR's head moves are published on (ADR-0036). A session
+    /// that wants to be woken by pushes subscribes to it as well as to
+    /// [`topic`](Self::topic); one that does not is never woken by a push.
+    pub fn push_topic(&self) -> Topic {
+        // `new` ran this string through `Topic::parse` too.
+        Topic::parse(self.push_canonical())
+            .expect("canonical github.pr-push topic is always a valid topic")
+    }
+
     /// Assemble the canonical topic string. The single source of truth for the
     /// grammar, shared by `new` (validation) and `topic()` (construction).
     fn canonical(&self) -> String {
         format!(
             "{GITHUB_PR_PREFIX}{}/{}#{}",
+            self.owner, self.repo, self.number
+        )
+    }
+
+    /// [`canonical`](Self::canonical) for the push topic.
+    fn push_canonical(&self) -> String {
+        format!(
+            "{GITHUB_PR_PUSH_PREFIX}{}/{}#{}",
             self.owner, self.repo, self.number
         )
     }
@@ -316,11 +346,9 @@ impl GithubPr {
             });
         }
 
-        Ok(Self {
-            owner: owner.to_string(),
-            repo: repo.to_string(),
-            number,
-        })
+        // Through `new`, so a PR parsed from a topic carries the same guarantee
+        // as one built directly: its push topic fits the length bound as well.
+        Self::new(owner, repo, number)
     }
 
     fn check_segment(field: &'static str, value: &str) -> Result<(), TopicError> {
@@ -534,15 +562,27 @@ mod tests {
     }
 
     #[test]
+    fn push_topic_is_its_own_namespace() {
+        let pr = GithubPr::new("acme", "widget.js", 7).unwrap();
+        assert_eq!(pr.push_topic().as_str(), "github.pr-push.acme/widget.js#7");
+        assert_eq!(
+            pr.push_topic().as_github_pr(),
+            Err(TopicError::NotGithubPr),
+            "a push topic must never parse as a PR topic"
+        );
+    }
+
+    #[test]
     fn github_pr_new_topic_length_boundary() {
         // Regression guard for the latent panic: `new` must reject an
         // over-long assembled topic rather than returning a value whose
-        // `topic()` later panics. Build an owner that makes the canonical
-        // string land on exactly MAX_TOPIC_LEN, then one longer.
-        let fixed = GITHUB_PR_PREFIX.len() + "/r#1".len(); // repo="r", number=1
+        // `topic()` or `push_topic()` later panics. The push topic is the longer
+        // of the two, so build an owner that makes IT land on exactly
+        // MAX_TOPIC_LEN, then one longer.
+        let fixed = GITHUB_PR_PUSH_PREFIX.len() + "/r#1".len(); // repo="r", number=1
         let owner_ok = "o".repeat(MAX_TOPIC_LEN - fixed);
         let pr = GithubPr::new(owner_ok, "r", 1).unwrap();
-        assert_eq!(pr.topic().as_str().len(), MAX_TOPIC_LEN);
+        assert_eq!(pr.push_topic().as_str().len(), MAX_TOPIC_LEN);
 
         let owner_over = "o".repeat(MAX_TOPIC_LEN - fixed + 1);
         assert!(matches!(

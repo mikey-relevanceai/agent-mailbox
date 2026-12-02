@@ -28,7 +28,7 @@
 use serde_json::json;
 use tracing::debug;
 
-use mailbox_protocol::{AdapterId, SLACK_BOT_CONFIG_KIND, slack_bot_topic};
+use mailbox_protocol::{AdapterId, GithubPr, SLACK_BOT_CONFIG_KIND, slack_bot_topic};
 
 use crate::host::AdapterConfig;
 use crate::host::subprocess::AdapterSpec;
@@ -194,12 +194,14 @@ impl AdapterResolver for GithubResolver {
                 let (owner, repo_name) = repo.split_once('/').ok_or_else(|| {
                     ResolveError::Invalid(format!("watch repo {repo:?} is not owner/repo"))
                 })?;
-                let topic = topic_for_watch(watch).ok_or_else(|| {
-                    ResolveError::Invalid(format!("invalid github repo {repo:?}"))
-                })?;
+                let pr_ref = GithubPr::new(owner, repo_name, *pr)
+                    .map_err(|_| ResolveError::Invalid(format!("invalid github repo {repo:?}")))?;
                 let config = json!({
                     "kind": WatchKind::GithubPr.as_str(),
-                    "topic": topic.as_str(),
+                    "topic": pr_ref.topic().as_str(),
+                    // Where the adapter publishes head moves (ADR-0036); the
+                    // supervisor binds the adapter to this topic as well.
+                    "push_topic": pr_ref.push_topic().as_str(),
                     "owner": owner,
                     "repo": repo_name,
                     "number": pr,
@@ -524,6 +526,10 @@ mod tests {
         let resolved = GithubResolver.resolve(&github_watch()).unwrap();
         let config = resolved.config.value();
         assert_eq!(config["topic"], "github.pr.octocat/hello-world#42");
+        assert_eq!(
+            config["push_topic"], "github.pr-push.octocat/hello-world#42",
+            "the adapter is told where head moves go (ADR-0036)"
+        );
         assert_eq!(config["owner"], "octocat");
         assert_eq!(config["repo"], "hello-world");
         assert_eq!(config["number"], 42);

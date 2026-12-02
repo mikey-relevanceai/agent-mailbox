@@ -440,17 +440,18 @@ impl SubprocessTransport {
     /// Like [`start`](Self::start), but also relays the adapter's
     /// [`mailbox_protocol::Baseline`] lines to `baseline_sink` (design/01 / card
     /// 10: baseline-via-protocol) and CONSTRAINS the adapter to publish only on
-    /// `expected_topic` — a `Publish` to any other topic is rejected, not
+    /// `bound_topics` — a `Publish` to any other topic is rejected, not
     /// forwarded (provenance: an adapter must not inject events onto another
     /// entity's topic — review item C). The supervisor passes the watch's own
-    /// topic here; `start`/`start_with_limits` pass no sink and no topic, so a
-    /// hand-run or a happy-path test is unconstrained.
+    /// topics here: one for most kinds, and a PR's topic plus its push topic for
+    /// `github-pr` (ADR-0036). `start`/`start_with_limits` pass no sink and no
+    /// topics, so a hand-run or a happy-path test is unconstrained.
     pub async fn start_with_baseline(
         spec: AdapterSpec,
         config: AdapterConfig,
         bus: Bus,
         baseline_sink: Arc<dyn BaselineSink>,
-        expected_topic: Topic,
+        bound_topics: Vec<Topic>,
     ) -> Result<Self, HostError> {
         Self::start_inner(
             spec,
@@ -458,7 +459,7 @@ impl SubprocessTransport {
             bus,
             HostLimits::from_env(),
             Some(baseline_sink),
-            Some(expected_topic),
+            Some(bound_topics),
         )
         .await
     }
@@ -468,8 +469,8 @@ impl SubprocessTransport {
     /// [`start_with_baseline`](Self::start_with_baseline). The optional
     /// `baseline_sink` is threaded into the stdout-forwarding task so a `Baseline`
     /// line is relayed to storage the same way a `Publish` line is relayed to the
-    /// bus — the transport itself stays storage-free. `expected_topic`, when set,
-    /// binds the adapter to a single entity topic (see
+    /// bus — the transport itself stays storage-free. `bound_topics`, when set,
+    /// binds the adapter to its entity's topics (see
     /// [`start_with_baseline`](Self::start_with_baseline)).
     async fn start_inner(
         spec: AdapterSpec,
@@ -477,7 +478,7 @@ impl SubprocessTransport {
         bus: Bus,
         limits: HostLimits,
         baseline_sink: Option<Arc<dyn BaselineSink>>,
-        expected_topic: Option<Topic>,
+        bound_topics: Option<Vec<Topic>>,
     ) -> Result<Self, HostError> {
         // Serialize the opaque config to ONE line before we spawn, so a bad
         // config value fails fast without leaving a child running.
@@ -544,7 +545,7 @@ impl SubprocessTransport {
             max_line,
             Arc::clone(&health),
             baseline_sink,
-            expected_topic,
+            bound_topics,
         ));
         let stderr_task = tokio::spawn(log_stderr(stderr, spec.adapter_id.clone(), pid, max_line));
 
@@ -799,7 +800,7 @@ async fn forward_stdout(
     max_line: usize,
     health: Arc<HealthCounters>,
     baseline_sink: Option<Arc<dyn BaselineSink>>,
-    expected_topic: Option<Topic>,
+    bound_topics: Option<Vec<Topic>>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line_number = 0usize;
@@ -826,7 +827,7 @@ async fn forward_stdout(
                     &adapter_id,
                     &health,
                     baseline_sink.as_ref(),
-                    expected_topic.as_ref(),
+                    bound_topics.as_deref(),
                 )
                 .await;
             }
@@ -861,7 +862,7 @@ async fn handle_line(
     adapter_id: &AdapterId,
     health: &HealthCounters,
     baseline_sink: Option<&Arc<dyn BaselineSink>>,
-    expected_topic: Option<&Topic>,
+    bound_topics: Option<&[Topic]>,
 ) {
     // A blank line is legal NDJSON padding — skip it silently, uncounted.
     let text = match std::str::from_utf8(bytes) {
@@ -880,18 +881,19 @@ async fn handle_line(
 
     match decode_line(text) {
         Ok(Message::Publish(publish)) => {
-            // Provenance (review item C): a transport bound to one entity topic
-            // rejects a Publish to any OTHER topic — an adapter must not inject
-            // events onto another entity's topic. Host-enforced, exactly like the
-            // adapter_id is host-stamped rather than adapter-asserted.
-            if let Some(expected) = expected_topic
-                && &publish.topic != expected
+            // Provenance (review item C): a transport bound to its entity's
+            // topics rejects a Publish to any OTHER topic — an adapter must not
+            // inject events onto another entity's topic. Host-enforced, exactly
+            // like the adapter_id is host-stamped rather than adapter-asserted.
+            if let Some(bound) = bound_topics
+                && !bound.contains(&publish.topic)
             {
                 health.record_rejected();
+                let expected: Vec<&str> = bound.iter().map(Topic::as_str).collect();
                 warn!(
                     adapter = adapter_id.0.as_str(),
                     line = line_number,
-                    expected = expected.as_str(),
+                    ?expected,
                     got = publish.topic.as_str(),
                     "rejected adapter publish to a foreign topic; skipping"
                 );
@@ -1470,7 +1472,7 @@ mod tests {
             &adapter,
             &health,
             None,
-            Some(&expected),
+            Some(std::slice::from_ref(&expected)),
         )
         .await;
 
@@ -1501,7 +1503,7 @@ mod tests {
             &adapter,
             &health,
             None,
-            Some(&expected),
+            Some(std::slice::from_ref(&expected)),
         )
         .await;
 
@@ -1511,5 +1513,41 @@ mod tests {
             "a publish on the bound topic is forwarded"
         );
         assert_eq!(snap.rejected, 0);
+    }
+
+    /// A `github-pr` adapter is bound to its PR's topic AND that PR's push topic
+    /// (ADR-0036). The push topic is forwarded; another PR's push topic is not.
+    #[tokio::test]
+    async fn handle_line_forwards_any_bound_topic_and_only_those() {
+        let (bus, _path, _dir) = healthy_bus().await;
+        let health = HealthCounters::default();
+        let adapter = AdapterId("host-id".to_string());
+        let pr = GithubPr::new("octocat", "hello-world", 42).unwrap();
+        let bound = [pr.topic(), pr.push_topic()];
+        let other = GithubPr::new("victim", "repo", 99).unwrap().push_topic();
+
+        for topic in [pr.push_topic(), other] {
+            let line = encode_line(&Message::Publish(Publish {
+                topic,
+                adapter: AdapterId("self-reported".to_string()),
+                body: json!({ "edge": "head_changed" }),
+                subject: None,
+            }))
+            .unwrap();
+            handle_line(
+                line.as_bytes(),
+                1,
+                &bus,
+                &adapter,
+                &health,
+                None,
+                Some(&bound),
+            )
+            .await;
+        }
+
+        let snap = health.snapshot();
+        assert_eq!(snap.forwarded, 1, "the PR's own push topic is forwarded");
+        assert_eq!(snap.rejected, 1, "another PR's push topic is rejected");
     }
 }

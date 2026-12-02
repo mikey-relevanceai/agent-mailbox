@@ -451,6 +451,23 @@ pub fn topic_for_watch(watch: &Watch) -> Option<Topic> {
     }
 }
 
+/// Every topic a watch's adapter may publish on: its [`topic_for_watch`], plus,
+/// for a `github-pr` watch, the PR's push topic (ADR-0036). The host rejects a
+/// publish anywhere else. `None` exactly when [`topic_for_watch`] is.
+pub fn bound_topics(watch: &Watch) -> Option<Vec<Topic>> {
+    match &watch.target {
+        WatchTarget::GithubPr { repo, pr } => {
+            let (owner, repo) = repo.split_once('/')?;
+            let pr = GithubPr::new(owner, repo, *pr).ok()?;
+            Some(vec![pr.topic(), pr.push_topic()])
+        }
+        WatchTarget::Stub { .. }
+        | WatchTarget::Slack { .. }
+        | WatchTarget::GithubReviewRequests { .. }
+        | WatchTarget::SlackBot { .. } => topic_for_watch(watch).map(|topic| vec![topic]),
+    }
+}
+
 /// Merge the persisted baseline into an adapter's spawn config under a
 /// `"baseline"` key (design/01 / card 10). `None` (never baselined) injects JSON
 /// `null`, so an adapter always sees the key and treats null as "first poll —
@@ -739,12 +756,12 @@ impl Actor {
             storage: self.storage.clone(),
             watch_id,
         });
-        // Provenance (review item C): bind the transport to this entity's topic so
-        // the adapter can publish ONLY on it — a Publish to any other topic is
-        // rejected by the host. A watch whose stored repo is not a well-formed
+        // Provenance (review item C): bind the transport to this entity's topics
+        // so the adapter can publish ONLY on them — a Publish to any other topic
+        // is rejected by the host. A watch whose stored repo is not a well-formed
         // entity topic cannot be provenance-bound, so we refuse to start it
         // unconstrained (counts as a failed start).
-        let Some(entity_topic) = topic_for_watch(&watch) else {
+        let Some(entity_topics) = bound_topics(&watch) else {
             warn!(
                 watch = watch_id.get(),
                 kind = watch.target.kind().as_str(),
@@ -758,7 +775,7 @@ impl Actor {
             config,
             self.bus.clone(),
             sink,
-            entity_topic,
+            entity_topics,
         )
         .await
         {

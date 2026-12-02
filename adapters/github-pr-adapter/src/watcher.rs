@@ -4,7 +4,7 @@
 
 use std::future::Future;
 
-use mailbox_protocol::Subject;
+use mailbox_protocol::{Subject, Topic};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -33,6 +33,11 @@ pub trait Watcher {
         obs: &Self::Observation,
     ) -> (Self::Baseline, Vec<Self::Edge>);
     fn edge_kind(&self, edge: &Self::Edge) -> &'static str;
+    /// Where `edge` is published: the watch's own topic unless a mode says
+    /// otherwise, or `None` when the config named nowhere for it.
+    fn destination<'a>(&'a self, _edge: &Self::Edge, watch_topic: &'a Topic) -> Option<&'a Topic> {
+        Some(watch_topic)
+    }
     fn describe(&self, edge: &Self::Edge) -> String;
     fn body(&self, edge: &Self::Edge) -> Value;
     fn subject(&self, edge: &Self::Edge, obs: &Self::Observation) -> Option<Subject>;
@@ -43,11 +48,18 @@ pub trait Watcher {
 /// cannot disagree.
 pub struct PrWatcher {
     client: GhClient,
+    /// Where head moves go (ADR-0036). `None` when the bridge's resolver
+    /// predates push topics.
+    push_topic: Option<Topic>,
 }
 
 impl PrWatcher {
-    pub fn new(client: GhClient) -> Self {
-        Self { client }
+    pub fn new(client: GhClient, push_topic: Option<Topic>) -> Self {
+        Self { client, push_topic }
+    }
+
+    pub fn push_topic(&self) -> Option<&Topic> {
+        self.push_topic.as_ref()
     }
 
     /// `owner/repo`.
@@ -83,6 +95,20 @@ impl Watcher for PrWatcher {
 
     fn edge_kind(&self, edge: &Self::Edge) -> &'static str {
         edge.kind()
+    }
+
+    /// A push goes to its own topic, so it wakes only the sessions that asked
+    /// for pushes; every other edge goes to the PR topic.
+    fn destination<'a>(&'a self, edge: &Self::Edge, watch_topic: &'a Topic) -> Option<&'a Topic> {
+        match edge {
+            snapshot::Edge::HeadChanged { .. } => self.push_topic.as_ref(),
+            snapshot::Edge::Merged
+            | snapshot::Edge::Conflicting
+            | snapshot::Edge::NewReviews { .. }
+            | snapshot::Edge::NewReviewThreads { .. }
+            | snapshot::Edge::NewComments { .. }
+            | snapshot::Edge::CiFailure { .. } => Some(watch_topic),
+        }
     }
 
     fn describe(&self, edge: &Self::Edge) -> String {
