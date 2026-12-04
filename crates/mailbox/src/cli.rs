@@ -18,8 +18,8 @@ use mailbox::doctor::{Reachability, WakeVerdict};
 use mailbox::storage::{SessionId, StorageConfig, SubscribeKind};
 use mailbox_harness::hook::HookInput;
 use mailbox_protocol::{
-    AdapterId, GithubLogin, GithubPr, SlackFilter, SlackFilters, SlackWatch, Subject, Topic,
-    inbox_topic, stub_topic,
+    AdapterId, GithubLogin, GithubPr, GithubRepo, RequestRoute, ReviewRequestFilters, SlackFilter,
+    SlackFilters, SlackWatch, Subject, Topic, inbox_topic, stub_topic,
 };
 
 use crate::client;
@@ -494,6 +494,27 @@ pub struct ReviewRequestsWatchArgs {
     /// search allows 30 a minute for the whole `gh` login.
     #[arg(long, default_value_t = 60)]
     pub interval: u64,
+    /// Wake only for PRs in this repo (`owner/repo`). Repeat for more repos; any
+    /// of them counts. Without it, every repo counts. GitHub ignores a repo that
+    /// does not exist, so a misspelt one is silently never matched.
+    #[arg(long = "repo", value_name = "OWNER/REPO", value_parser = parse_github_repo)]
+    pub repos: Vec<GithubRepo>,
+    /// Wake only when the PR asks for the login by name, not only through a team
+    /// it is on. A PR asking both ways still wakes.
+    #[arg(long)]
+    pub direct_only: bool,
+}
+
+impl ReviewRequestsWatchArgs {
+    /// The whole filter set (ADR-0037): a re-watch without the flags clears them.
+    fn filters(&self) -> ReviewRequestFilters {
+        let route = if self.direct_only {
+            RequestRoute::Direct
+        } else {
+            RequestRoute::DirectOrTeam
+        };
+        ReviewRequestFilters::new(self.repos.iter().cloned(), route)
+    }
 }
 
 #[derive(Args, Debug)]
@@ -892,6 +913,7 @@ async fn run_watch(format: OutputFormat, args: WatchArgs) -> anyhow::Result<Exit
         },
         WatchTargetCmd::GithubReviewRequests(args) => Request::WatchReviewRequests {
             session: resolve_wakeable_session_or_fail(format)?,
+            filters: args.filters(),
             login: args.login,
             interval_secs: args.interval,
         },
@@ -1208,27 +1230,40 @@ async fn request(format: OutputFormat, request: Request) -> anyhow::Result<ExitC
 
 /// Why a watch reply does not confirm the filters asked for, if it does not.
 ///
-/// A daemon built before filters (ADR-0029) decodes `watch_slack` without
-/// complaint and records the watch unfiltered, because serde ignores the unknown
-/// `skip` field. Reporting success then would leave the agent believing it will
-/// not be woken by messages that will wake it. The daemon echoes what it
-/// recorded, and an old one echoes nothing.
+/// A daemon built before filters (ADR-0029, ADR-0037) decodes the request
+/// without complaint and records the watch unfiltered, because serde ignores an
+/// unknown field. Reporting success then would leave the agent believing it will
+/// not be woken by things that will wake it. The daemon echoes what it recorded,
+/// and an old one echoes nothing.
 fn unapplied_filters(request: &Request, response: &Response) -> Option<String> {
-    let asked = match request {
-        Request::WatchSlack { skip, .. } | Request::WatchSlackBot { skip, .. } => skip,
-        _ => return None,
-    };
-    let Response::Watched { topic, skip, .. } = response else {
+    let Response::Watched {
+        topic,
+        skip,
+        filters,
+        ..
+    } = response
+    else {
         return None;
     };
     // An old daemon replying to a request with no filters did what was asked.
-    (!asked.is_empty() && skip.as_ref() != Some(asked)).then(|| {
-        format!(
-            "the running daemon recorded {} WITHOUT the --skip filters: it predates them. \
-             Restart `mailbox serve` with this version, then watch again",
-            topic.as_str()
-        )
-    })
+    let flags = match request {
+        Request::WatchSlack { skip: asked, .. } | Request::WatchSlackBot { skip: asked, .. }
+            if !asked.is_empty() && skip.as_ref() != Some(asked) =>
+        {
+            "--skip"
+        }
+        Request::WatchReviewRequests { filters: asked, .. }
+            if !asked.is_empty() && filters.as_ref() != Some(asked) =>
+        {
+            "--repo/--direct-only"
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "the running daemon recorded {} WITHOUT the {flags} filters: it predates them. \
+         Restart `mailbox serve` with this version, then watch again",
+        topic.as_str()
+    ))
 }
 
 /// Build the edge error. In JSON mode it first prints the TYPED
@@ -1437,9 +1472,11 @@ fn render_human(response: &Response) {
             interest,
             subscribe,
             skip,
+            filters,
         } => {
-            let skipping = match skip {
-                Some(skip) if !skip.is_empty() => format!(", skipping: {skip}"),
+            let skipping = match (skip, filters) {
+                (Some(skip), _) if !skip.is_empty() => format!(", skipping: {skip}"),
+                (_, Some(filters)) if !filters.is_empty() => format!(", only: {filters}"),
                 _ => String::new(),
             };
             println!(
@@ -1711,8 +1748,9 @@ fn render_status_body(report: &StatusReport) {
                 | WatchKindWire::GithubReviewRequests
                 | WatchKindWire::SlackBot => watch.repo.clone(),
             };
-            let skipping = match &watch.skip {
-                Some(skip) if !skip.is_empty() => format!(" skip=[{skip}]"),
+            let skipping = match (&watch.skip, &watch.filters) {
+                (Some(skip), _) if !skip.is_empty() => format!(" skip=[{skip}]"),
+                (_, Some(filters)) if !filters.is_empty() => format!(" only=[{filters}]"),
                 _ => String::new(),
             };
             // The bot watch is pushed to over Socket Mode, so it has no poll
@@ -1826,6 +1864,12 @@ fn parse_stub_label(label: &str) -> anyhow::Result<String> {
 /// before any request is sent.
 fn parse_github_login(raw: &str) -> Result<GithubLogin, String> {
     GithubLogin::parse(raw).map_err(|err| err.to_string())
+}
+
+/// Clap value parser for `--repo`, so a repo that could not be spliced into a
+/// search query is a usage error before any request is sent.
+fn parse_github_repo(raw: &str) -> Result<GithubRepo, String> {
+    GithubRepo::parse(raw).map_err(|err| err.to_string())
 }
 
 /// Clap value parser for `--skip`, so a bad filter is a usage error before any
@@ -2611,6 +2655,7 @@ mod tests {
             interest: 1,
             subscribe: SubscribeState::AlreadySubscribed,
             skip,
+            filters: None,
         }
     }
 
@@ -2639,6 +2684,82 @@ mod tests {
             unapplied_filters(&watch_slack(SlackFilters::default()), &watched(None)),
             None,
             "no filters asked, none needed"
+        );
+    }
+
+    /// A daemon from before ADR-0037 records a review-request watch unfiltered
+    /// and echoes no `filters`; that must not read as success.
+    #[test]
+    fn a_review_request_reply_without_the_filters_asked_for_is_a_failure() {
+        let arg_direct = ReviewRequestFilters::new(
+            [GithubRepo::parse("RelevanceAI/arg").unwrap()],
+            RequestRoute::Direct,
+        );
+        let watch = |filters| Request::WatchReviewRequests {
+            session: SessionId::new("s"),
+            login: GithubLogin::parse("octocat").unwrap(),
+            interval_secs: 60,
+            filters,
+        };
+        let reply = |filters| Response::Watched {
+            topic: Topic::parse("github.review-requests.octocat").unwrap(),
+            interest: 1,
+            subscribe: SubscribeState::AlreadySubscribed,
+            skip: None,
+            filters,
+        };
+        let message = unapplied_filters(&watch(arg_direct.clone()), &reply(None))
+            .expect("an old daemon's reply must not pass");
+        assert!(
+            message.contains("WITHOUT the --repo/--direct-only filters"),
+            "{message}"
+        );
+        assert_eq!(
+            unapplied_filters(&watch(arg_direct.clone()), &reply(Some(arg_direct))),
+            None
+        );
+        assert_eq!(
+            unapplied_filters(&watch(ReviewRequestFilters::default()), &reply(None)),
+            None,
+            "no filters asked, none needed"
+        );
+    }
+
+    #[test]
+    fn review_request_flags_parse_into_the_whole_filter_set() {
+        let cli = Cli::try_parse_from([
+            "mailbox",
+            "watch",
+            "github-review-requests",
+            "octocat",
+            "--repo",
+            "RelevanceAI/arg",
+            "--repo",
+            "RelevanceAI/relevance-api-node",
+            "--direct-only",
+        ])
+        .unwrap();
+        let Command::Watch(WatchArgs {
+            target: WatchTargetCmd::GithubReviewRequests(args),
+        }) = cli.command
+        else {
+            panic!("expected watch github-review-requests");
+        };
+        assert_eq!(
+            args.filters().to_string(),
+            "--repo relevanceai/arg --repo relevanceai/relevance-api-node --direct-only"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "mailbox",
+                "watch",
+                "github-review-requests",
+                "octocat",
+                "--repo",
+                "arg",
+            ])
+            .is_err(),
+            "a repo without its owner is a usage error"
         );
     }
 

@@ -25,6 +25,12 @@ pub trait Watcher {
     type Edge;
 
     fn observe(&self) -> impl Future<Output = Result<Self::Observation, GhError>>;
+    /// Whether an injected baseline describes what this watcher observes, so
+    /// diffing against it fires only real changes. One that does not is
+    /// discarded and the first poll re-baselines, firing nothing.
+    fn resumes_from(&self, _baseline: &Self::Baseline) -> bool {
+        true
+    }
     /// The first poll's baseline. Nothing fires on it.
     fn first_baseline(&self, obs: &Self::Observation) -> Self::Baseline;
     fn apply(
@@ -102,11 +108,17 @@ impl Watcher for PrWatcher {
 /// (design/03).
 pub struct ReviewRequestsWatcher {
     client: review_search::Client,
+    /// The query a baseline with none recorded was taken under: the unfiltered
+    /// one, the only query the adapter ran before filters (ADR-0037).
+    legacy_query: String,
 }
 
 impl ReviewRequestsWatcher {
-    pub fn new(client: review_search::Client) -> Self {
-        Self { client }
+    pub fn new(client: review_search::Client, legacy_query: String) -> Self {
+        Self {
+            client,
+            legacy_query,
+        }
     }
 }
 
@@ -117,6 +129,21 @@ impl Watcher for ReviewRequestsWatcher {
 
     fn observe(&self) -> impl Future<Output = Result<Self::Observation, GhError>> {
         self.client.observe()
+    }
+
+    /// A baseline taken under other filters describes another set (ADR-0037).
+    /// Diffing against it would wake for every PR the new filters let in that
+    /// the old ones kept out, all of them already pending.
+    fn resumes_from(&self, baseline: &Self::Baseline) -> bool {
+        let answers = baseline.answers(self.client.query(), &self.legacy_query);
+        if !answers {
+            info!(
+                baseline_query = baseline.query.as_deref().unwrap_or(&self.legacy_query),
+                query = self.client.query(),
+                "the persisted baseline was taken under other filters; re-baselining silently"
+            );
+        }
+        answers
     }
 
     fn first_baseline(&self, obs: &Self::Observation) -> Self::Baseline {

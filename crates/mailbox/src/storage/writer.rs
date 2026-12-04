@@ -26,16 +26,16 @@ use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 
 use mailbox_protocol::{
-    AdapterId, Cursor, Event, EventId, GithubLogin, Offset, SlackFilters, SlackWatch, Subject,
-    Timestamp, Topic, inbox_topic,
+    AdapterId, Cursor, Event, EventId, GithubLogin, Offset, ReviewRequestFilters, SlackFilters,
+    SlackWatch, Subject, Timestamp, Topic, inbox_topic,
 };
 
 use super::error::StorageError;
 use super::model::{
-    EndSessionOutcome, ExpiredSuspensions, FilterChange, HistoryEntry, HistoryScope, Pid, ReadPage,
-    RecordInterestOutcome, ResumeOutcome, SLACK_BOT_KEY, SessionId, SubjectBudget, SubscribeKind,
-    SubscribeOutcome, TopicDigest, TopicSummary, Watch, WatchId, WatchKind, WatchSpec, WatchState,
-    WatchTarget,
+    EndSessionOutcome, ExpiredSuspensions, FilterChange, HistoryEntry, HistoryScope, NO_FILTERS,
+    Pid, ReadPage, RecordInterestOutcome, ResumeOutcome, SLACK_BOT_KEY, SessionId, SubjectBudget,
+    SubscribeKind, SubscribeOutcome, TopicDigest, TopicSummary, Watch, WatchFilters, WatchId,
+    WatchKind, WatchSpec, WatchState, WatchTarget,
 };
 
 /// How long after a session ends its tombstone refuses a re-subscription of the
@@ -1684,11 +1684,12 @@ fn do_record_interest(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let wanted = spec.target.skip().cloned().unwrap_or_default();
+    let kind = spec.target.kind();
+    let wanted = spec.target.filters();
     let existing = match existing {
         Some((id, stored)) => {
             let id = WatchId::new(id);
-            Some((id, slack_filters(id, &stored)?))
+            Some((id, stored_filters(kind, id, &stored)?))
         }
         None => None,
     };
@@ -1696,7 +1697,8 @@ fn do_record_interest(
         Some((_, stored)) if *stored != wanted => FilterChange::Replaced,
         _ => FilterChange::Unchanged,
     };
-    if let (Some((id, stored)), FilterChange::Replaced) = (&existing, filters) {
+    // Only a kind with filters can differ, so `stored` is `Some` here.
+    if let (Some((id, Some(stored))), FilterChange::Replaced) = (&existing, filters) {
         let other_sessions: i64 = tx.query_row(
             "SELECT COUNT(*) FROM watch_interest WHERE watch_id = ?1 AND session_id != ?2",
             params![id.get(), session.as_str()],
@@ -1708,7 +1710,7 @@ fn do_record_interest(
                 session = session.as_str(),
                 other_sessions,
                 current = %stored,
-                wanted = %wanted,
+                wanted = %wanted.as_ref().map(ToString::to_string).unwrap_or_default(),
                 "refused a filter change other sessions are relying on"
             );
             // Dropping `tx` rolls back; nothing was written.
@@ -1735,12 +1737,12 @@ fn do_record_interest(
         })?
         .target;
     tx.commit()?;
-    if let (FilterChange::Replaced, Some((_, previous))) = (filters, &existing) {
+    if let (FilterChange::Replaced, Some((_, Some(previous)))) = (filters, &existing) {
         info!(
             watch = watch.get(),
             session = session.as_str(),
             previous = %previous,
-            filters = %wanted,
+            filters = %wanted.as_ref().map(ToString::to_string).unwrap_or_default(),
             "replaced the watch's filters (no other session was interested)"
         );
     }
@@ -1748,7 +1750,7 @@ fn do_record_interest(
         watch,
         interest,
         filter_change: filters,
-        skip: recorded.skip().cloned(),
+        filters: recorded.filters(),
     })
 }
 
@@ -1903,19 +1905,7 @@ fn build_watch(
     // PR number" are rejected as corrupt and unrepresentable downstream. Only
     // this store writes these rows, and it always writes the unused column as 0
     // (and an unused `filters` as `[]`).
-    if !matches!(
-        kind,
-        WatchKind::SlackChannel | WatchKind::SlackThread | WatchKind::SlackBot
-    ) && !slack_filters(id, filters)?.is_empty()
-    {
-        return Err(StorageError::Corrupt {
-            detail: format!(
-                "{} watch {} carries filters {filters:?}",
-                kind.as_str(),
-                id.get()
-            ),
-        });
-    }
+    let parsed_filters = stored_filters(kind, id, filters)?;
     let target = match kind {
         WatchKind::GithubPr => {
             if count != 0 {
@@ -1959,7 +1949,12 @@ fn build_watch(
                     id.get()
                 ),
             })?;
-            WatchTarget::GithubReviewRequests { login }
+            WatchTarget::GithubReviewRequests {
+                login,
+                filters: parsed_filters
+                    .and_then(WatchFilters::into_review_requests)
+                    .unwrap_or_default(),
+            }
         }
         WatchKind::SlackBot => {
             // Nothing is polled, so a non-zero interval would be a placeholder
@@ -2010,6 +2005,41 @@ fn slack_watch(
 
 /// A Slack row's `filters` column. Only parsed filters are ever written, so one
 /// that does not parse now is corrupt, never a reason to run the watch unfiltered.
+/// Parse a row's `filters` column in its kind's vocabulary. A kind without
+/// filters must hold `[]`: anything else is corrupt, never ignored.
+fn stored_filters(
+    kind: WatchKind,
+    id: WatchId,
+    filters: &str,
+) -> Result<Option<WatchFilters>, StorageError> {
+    match kind {
+        WatchKind::SlackChannel | WatchKind::SlackThread | WatchKind::SlackBot => {
+            Ok(Some(WatchFilters::Slack(slack_filters(id, filters)?)))
+        }
+        // `[]` is none: what every row written before ADR-0037 holds, and what
+        // `filters_column` still writes for none.
+        WatchKind::GithubReviewRequests if filters == NO_FILTERS => Ok(Some(
+            WatchFilters::ReviewRequests(ReviewRequestFilters::default()),
+        )),
+        WatchKind::GithubReviewRequests => serde_json::from_str(filters)
+            .map(|parsed| Some(WatchFilters::ReviewRequests(parsed)))
+            .map_err(|err| StorageError::Corrupt {
+                detail: format!(
+                    "github-review-requests watch {} has invalid filters: {err}",
+                    id.get()
+                ),
+            }),
+        WatchKind::GithubPr | WatchKind::Stub if filters == NO_FILTERS => Ok(None),
+        WatchKind::GithubPr | WatchKind::Stub => Err(StorageError::Corrupt {
+            detail: format!(
+                "{} watch {} carries filters {filters:?}",
+                kind.as_str(),
+                id.get()
+            ),
+        }),
+    }
+}
+
 fn slack_filters(id: WatchId, filters: &str) -> Result<SlackFilters, StorageError> {
     serde_json::from_str(filters).map_err(|err| StorageError::Corrupt {
         detail: format!("slack watch {} has invalid filters: {err}", id.get()),
@@ -2707,7 +2737,7 @@ mod tests {
         assert_eq!(
             refused,
             RecordInterestOutcome::FiltersInUse {
-                current: slack_spec(&[APP_POSTS]).target.skip().cloned().unwrap(),
+                current: slack_spec(&[APP_POSTS]).target.filters().unwrap(),
                 other_sessions: 1,
             }
         );
@@ -2734,10 +2764,10 @@ mod tests {
             1,
         )
         .unwrap();
-        let RecordInterestOutcome::Recorded { skip, .. } = outcome else {
+        let RecordInterestOutcome::Recorded { filters, .. } = outcome else {
             panic!("expected Recorded, got {outcome:?}");
         };
-        assert_eq!(skip, slack_spec(&[APP_POSTS]).target.skip().cloned());
+        assert_eq!(filters, slack_spec(&[APP_POSTS]).target.filters());
     }
 
     /// A plain upsert must not be a second way to change filters other sessions
@@ -2846,13 +2876,102 @@ mod tests {
             &WatchSpec {
                 target: WatchTarget::GithubReviewRequests {
                     login: login.clone(),
+                    filters: ReviewRequestFilters::default(),
                 },
                 interval: std::time::Duration::from_secs(60),
             },
         )
         .unwrap();
         let watch = do_get_watch(&conn, id).unwrap().expect("the watch exists");
-        assert_eq!(watch.target, WatchTarget::GithubReviewRequests { login });
+        assert_eq!(
+            watch.target,
+            WatchTarget::GithubReviewRequests {
+                login,
+                filters: ReviewRequestFilters::default()
+            }
+        );
+        let column: String = conn
+            .query_row(
+                "SELECT filters FROM watch WHERE id = ?1",
+                [id.get()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            column, NO_FILTERS,
+            "an unfiltered row is what a daemon before ADR-0037 wrote and still reads"
+        );
+    }
+
+    fn review_spec(repos: &[&str], route: mailbox_protocol::RequestRoute) -> WatchSpec {
+        WatchSpec {
+            target: WatchTarget::GithubReviewRequests {
+                login: GithubLogin::parse("octocat").unwrap(),
+                filters: ReviewRequestFilters::new(
+                    repos
+                        .iter()
+                        .map(|r| mailbox_protocol::GithubRepo::parse(r).unwrap()),
+                    route,
+                ),
+            },
+            interval: std::time::Duration::from_secs(60),
+        }
+    }
+
+    /// ADR-0037 carries ADR-0029's rule over: a review-request watch's filters
+    /// round-trip, a sole session may change them, and a change another session
+    /// would hear is refused and writes nothing.
+    #[test]
+    fn review_request_filters_are_shared_like_slack_filters() {
+        use mailbox_protocol::RequestRoute::{Direct, DirectOrTeam};
+        let mut conn = migrated();
+        let a = SessionId::new("s-a");
+        let b = SessionId::new("s-b");
+        let arg_direct = review_spec(&["RelevanceAI/arg"], Direct);
+
+        let (id, _, change) = recorded(
+            do_record_interest(&mut conn, &review_spec(&[], DirectOrTeam), &a, 1).unwrap(),
+        );
+        assert_eq!(change, FilterChange::Unchanged, "a new watch");
+        let (_, _, change) = recorded(do_record_interest(&mut conn, &arg_direct, &a, 2).unwrap());
+        assert_eq!(change, FilterChange::Replaced, "A alone may narrow it");
+        assert_eq!(
+            do_get_watch(&conn, id).unwrap().unwrap().target,
+            arg_direct.target
+        );
+
+        let refused =
+            do_record_interest(&mut conn, &review_spec(&[], DirectOrTeam), &b, 3).unwrap();
+        assert_eq!(
+            refused,
+            RecordInterestOutcome::FiltersInUse {
+                current: arg_direct.target.filters().unwrap(),
+                other_sessions: 1,
+            }
+        );
+        assert_eq!(interest_count(&conn, id).unwrap(), 1, "B was not attached");
+
+        // The same set spelt differently is the same filters: shared.
+        let (_, interest, change) = recorded(
+            do_record_interest(&mut conn, &review_spec(&["relevanceai/ARG"], Direct), &b, 4)
+                .unwrap(),
+        );
+        assert_eq!((interest, change), (2, FilterChange::Unchanged));
+    }
+
+    /// A review-request row whose filters no longer parse fails as corrupt
+    /// rather than running unfiltered.
+    #[test]
+    fn review_request_watch_with_unparseable_filters_is_corrupt() {
+        let conn = migrated();
+        conn.execute(
+            "INSERT INTO watch (kind, repo, pr, interval_ms, publish_count, filters, state)
+             VALUES ('github-review-requests', 'octocat', 0, 60000, 0, '{\"route\":\"team\"}', 'desired')",
+            [],
+        )
+        .unwrap();
+        let err = do_get_watch(&conn, WatchId::new(1)).unwrap_err();
+        assert!(matches!(err, StorageError::Corrupt { .. }), "{err:?}");
     }
 
     #[test]

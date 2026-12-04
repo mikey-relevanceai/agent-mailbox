@@ -98,6 +98,18 @@ PR leaving the set (reviewed, closed, withdrawn) wakes nobody. A re-request afte
 review should wake you again (it is a new entry once your review cleared the old
 one). `@me` is refused; name the login.
 
+To hear only some of them, filter:
+
+```bash
+mailbox watch github-review-requests GITHUB_LOGIN --repo OWNER/REPO --direct-only
+```
+
+`--repo` (repeatable) wakes you only for those repos. `--direct-only` wakes you only
+when the PR names that user, not when it only asks a team they are on. A misspelt
+repo silently matches nothing. The flags are the whole set, so watching again without
+them clears them. If another session watches the same login with different filters,
+`watch` is refused and names the filters in force: share them, or ask that session.
+
 The wake says `review requested: OWNER/REPO#N` with the PR's link, and nothing about
 its content. Read the PR with `gh`. What you do about the request is whatever your
 own instructions say; the bridge has no opinion.
@@ -427,6 +439,7 @@ Session identity is automatic; none of these take a session argument.
 | message a peer | `mailbox send PEER_ID --text "..."` |
 | watch a PR | `mailbox watch github-pr OWNER/REPO#N` |
 | watch for review requests | `mailbox watch github-review-requests GITHUB_LOGIN` (not `@me`) |
+| ...only some repos, only direct requests | `... --repo OWNER/REPO --direct-only` |
 | watch a Slack channel / thread | `mailbox watch slack-channel CHANNEL_ID` / `mailbox watch slack-thread CHANNEL_ID/THREAD_TS` (or a Slack link); add `--skip user=USER_ID,app=APP_ID` to not be woken by those posts |
 | watch for @mentions of / DMs to the Slack bot | `mailbox watch slack-bot` |
 | subscribe to a topic | `mailbox subscribe TOPIC` |

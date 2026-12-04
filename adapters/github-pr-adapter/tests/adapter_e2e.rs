@@ -775,6 +775,117 @@ fn review_requests_set_changed_while_paging_is_skipped() {
     assert_eq!(result.baseline_count(), 1, "only the first poll's baseline");
 }
 
+// ==== review-request filters (ADR-0037) =========================================
+
+/// A review-request config for `octocat` with filters.
+fn filtered_review_config(max_polls: u64, baseline: Value, filters: Value) -> Value {
+    let mut config = review_config(max_polls, baseline);
+    config["filters"] = filters;
+    config
+}
+
+const UNFILTERED_QUERY: &str = "is:pr is:open archived:false review-requested:octocat";
+const ARG_DIRECT_QUERY: &str =
+    "is:pr is:open archived:false user-review-requested:octocat repo:relevanceai/arg";
+
+fn queries_sent(fake: &FakeGh) -> Vec<String> {
+    std::fs::read_to_string(fake.dir().join("search.args"))
+        .unwrap()
+        .lines()
+        .filter_map(|arg| arg.strip_prefix("q=").map(str::to_string))
+        .collect()
+}
+
+/// The filters go into the search query, so GitHub does the filtering, and the
+/// persisted baseline records which query it answers.
+#[test]
+fn review_request_filters_narrow_the_search_query() {
+    let fake = FakeGh::new();
+    fake.fixture("search", 0, &search_page(&[("RelevanceAI/arg", 1)]));
+    fake.fixture(
+        "search",
+        1,
+        &search_page(&[("RelevanceAI/arg", 1), ("RelevanceAI/arg", 2)]),
+    );
+
+    let filters = json!({ "repos": ["RelevanceAI/arg"], "route": "direct" });
+    let result = run_adapter(&fake, filtered_review_config(2, Value::Null, filters), &[]);
+    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+    assert_eq!(queries_sent(&fake), [ARG_DIRECT_QUERY, ARG_DIRECT_QUERY]);
+    assert_eq!(review_requested(&result).len(), 1, "{}", result.stdout);
+    assert_eq!(
+        result.last_baseline().expect("a baseline")["query"],
+        ARG_DIRECT_QUERY
+    );
+}
+
+/// **Changing the filters cannot fire a burst.** A baseline taken under other
+/// filters describes another set; diffing against it would wake for every PR the
+/// new filters let in, all already pending. The adapter re-baselines silently.
+#[test]
+fn a_baseline_from_other_filters_re_baselines_silently() {
+    let fake = FakeGh::new();
+    // Widening from arg-only/direct to unfiltered lets in two pending PRs the old
+    // baseline never knew about.
+    fake.fixture(
+        "search",
+        0,
+        &search_page(&[
+            ("RelevanceAI/arg", 1),
+            ("RelevanceAI/api", 2),
+            ("RelevanceAI/api", 3),
+        ]),
+    );
+    let narrow =
+        json!({ "requested": ["RelevanceAI/arg#1"], "leaving": [], "query": ARG_DIRECT_QUERY });
+
+    let result = run_adapter(&fake, review_config(2, narrow), &[]);
+    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+    assert_eq!(result.publish_count(), 0, "no burst: {}", result.stdout);
+    let baseline = result.last_baseline().expect("re-baselined");
+    assert_eq!(baseline["query"], UNFILTERED_QUERY);
+    assert_eq!(baseline["requested"].as_array().unwrap().len(), 3);
+}
+
+/// A baseline persisted before filters existed has no `query`. It was taken
+/// under the unfiltered query, so an unfiltered watch resumes from it (a new
+/// request still wakes), and a filtered one re-baselines.
+#[test]
+fn a_baseline_from_before_filters_resumes_only_an_unfiltered_watch() {
+    let legacy = json!({ "requested": ["acme/web#1"], "leaving": [] });
+
+    let fake = FakeGh::new();
+    fake.fixture(
+        "search",
+        0,
+        &search_page(&[("acme/web", 1), ("acme/web", 2)]),
+    );
+    let resumed = run_adapter(&fake, review_config(1, legacy.clone()), &[]);
+    assert_eq!(resumed.code, Some(0), "stderr: {}", resumed.stderr);
+    let fired = review_requested(&resumed);
+    assert_eq!(fired.len(), 1, "{}", resumed.stdout);
+    assert_eq!(fired[0]["body"]["pr"], 2);
+    assert_eq!(
+        resumed.last_baseline().expect("a baseline")["query"],
+        UNFILTERED_QUERY,
+        "the next persisted baseline records its query"
+    );
+
+    let fake = FakeGh::new();
+    fake.fixture(
+        "search",
+        0,
+        &search_page(&[("acme/web", 1), ("acme/web", 2)]),
+    );
+    let filtered = run_adapter(
+        &fake,
+        filtered_review_config(1, legacy, json!({ "route": "direct" })),
+        &[],
+    );
+    assert_eq!(filtered.code, Some(0), "stderr: {}", filtered.stderr);
+    assert_eq!(filtered.publish_count(), 0, "{}", filtered.stdout);
+}
+
 /// **An unchanged list is not billed** (ADR-0035). After the first full fetch,
 /// each list is requested with its last `ETag`; while it stays the same GitHub
 /// answers 304, which costs no quota, and the poll reuses the id it already had.

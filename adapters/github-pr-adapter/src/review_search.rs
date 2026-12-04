@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 
-use mailbox_protocol::{GithubLogin, GithubPr};
+use mailbox_protocol::{GithubLogin, GithubPr, RequestRoute, ReviewRequestFilters};
 use serde_json::Value;
 use tracing::debug;
 
@@ -29,28 +29,50 @@ pub const MAX_SEARCH_RESULTS: u64 = 1_000;
 /// per 100 pending requests; the one queue measured (13–14 PRs, ADR-0030) is one.
 const PER_PAGE: u64 = 100;
 
-/// The search query. The login's type is what makes splicing it in safe: a
-/// [`GithubLogin`] is letters, digits and hyphens, so it cannot add a qualifier.
-/// `archived:false` because nobody can review a PR in an archived repo.
-fn query(login: &GithubLogin) -> String {
-    format!("is:pr is:open archived:false review-requested:{login}")
+/// The search query. The types are what make splicing safe: a [`GithubLogin`]
+/// is letters, digits and hyphens, and a repo adds only `/`, `.` and `_`, so
+/// neither can add a qualifier. `archived:false` because nobody can review a PR
+/// in an archived repo.
+///
+/// The filters narrow the query rather than the results (ADR-0037), so a PR
+/// they exclude costs nothing and never counts toward search's 1,000-result cap.
+/// Several `repo:` qualifiers OR together, and GitHub ignores one naming a repo
+/// that does not exist (both measured 2026-12-02).
+pub fn query(login: &GithubLogin, filters: &ReviewRequestFilters) -> String {
+    let qualifier = match filters.route() {
+        RequestRoute::DirectOrTeam => "review-requested",
+        RequestRoute::Direct => "user-review-requested",
+    };
+    let mut query = format!("is:pr is:open archived:false {qualifier}:{login}");
+    for repo in filters.repos() {
+        query.push_str(&format!(" repo:{repo}"));
+    }
+    query
 }
 
 /// A poll client for one login's review requests.
 pub struct Client {
     gh: Gh,
-    login: GithubLogin,
+    query: String,
 }
 
 impl Client {
-    pub fn new(gh: Gh, login: GithubLogin) -> Self {
-        Self { gh, login }
+    pub fn new(gh: Gh, login: &GithubLogin, filters: &ReviewRequestFilters) -> Self {
+        Self {
+            gh,
+            query: query(login, filters),
+        }
     }
 
-    /// Poll once: every open PR requesting the login's review.
+    /// The search query each poll sends.
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Poll once: every open PR requesting the login's review that the filters
+    /// let through.
     pub async fn observe(&self) -> Result<Observation, GhError> {
-        let query = query(&self.login);
-        collect_pages(|page| self.fetch_page(&query, page)).await
+        collect_pages(&self.query, |page| self.fetch_page(&self.query, page)).await
     }
 
     async fn fetch_page(&self, query: &str, page: u64) -> Result<String, GhError> {
@@ -88,7 +110,7 @@ impl Client {
 /// absent for one poll, which [`crate::review_requests`] holds as `leaving`
 /// rather than forgetting — so it does not fire when it reappears. (Reasoned from
 /// the paging, not observed.)
-pub async fn collect_pages<F, Fut>(mut fetch_page: F) -> Result<Observation, GhError>
+pub async fn collect_pages<F, Fut>(query: &str, mut fetch_page: F) -> Result<Observation, GhError>
 where
     F: FnMut(u64) -> Fut,
     Fut: Future<Output = Result<String, GhError>>,
@@ -115,7 +137,7 @@ where
         }
         page += 1;
     }
-    Ok(Observation::new(requested.into_values()))
+    Ok(Observation::new(query, requested.into_values()))
 }
 
 /// One page of a `search/issues` response.
@@ -215,7 +237,7 @@ mod tests {
     /// Drive [`collect_pages`] over canned pages, recording which were asked for.
     async fn collect(pages: Vec<String>) -> (Result<Observation, GhError>, Vec<u64>) {
         let mut asked = Vec::new();
-        let result = collect_pages(|page| {
+        let result = collect_pages("q", |page| {
             asked.push(page);
             let body = pages
                 .get(page as usize - 1)
@@ -234,8 +256,41 @@ mod tests {
     #[test]
     fn the_query_is_open_prs_requesting_the_login_directly_or_by_team() {
         assert_eq!(
-            query(&GithubLogin::parse("Octocat").unwrap()),
+            query(
+                &GithubLogin::parse("Octocat").unwrap(),
+                &ReviewRequestFilters::default()
+            ),
             "is:pr is:open archived:false review-requested:octocat"
+        );
+    }
+
+    /// The unfiltered query is also what every baseline written before filters
+    /// existed was taken under, so it must not drift.
+    #[test]
+    fn the_filters_narrow_the_query() {
+        let login = GithubLogin::parse("octocat").unwrap();
+        let repos = [
+            mailbox_protocol::GithubRepo::parse("RelevanceAI/relevance-api-node").unwrap(),
+            mailbox_protocol::GithubRepo::parse("RelevanceAI/arg").unwrap(),
+        ];
+        assert_eq!(
+            query(
+                &login,
+                &ReviewRequestFilters::new(repos.clone(), RequestRoute::Direct)
+            ),
+            "is:pr is:open archived:false user-review-requested:octocat \
+             repo:relevanceai/arg repo:relevanceai/relevance-api-node"
+        );
+        assert_eq!(
+            query(&login, &ReviewRequestFilters::new([], RequestRoute::Direct)),
+            "is:pr is:open archived:false user-review-requested:octocat"
+        );
+        assert_eq!(
+            query(
+                &login,
+                &ReviewRequestFilters::new(repos[1..].to_vec(), RequestRoute::DirectOrTeam)
+            ),
+            "is:pr is:open archived:false review-requested:octocat repo:relevanceai/arg"
         );
     }
 

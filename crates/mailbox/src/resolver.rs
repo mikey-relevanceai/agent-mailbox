@@ -179,13 +179,18 @@ impl AdapterResolver for GithubResolver {
                     kind: watch.target.kind(),
                 })
             }
-            WatchTarget::GithubReviewRequests { login } => {
-                let config = json!({
+            WatchTarget::GithubReviewRequests { login, filters } => {
+                let mut config = json!({
                     "kind": WatchKind::GithubReviewRequests.as_str(),
                     "topic": login.review_requests_topic().as_str(),
                     "login": login.as_str(),
                     "interval_ms": interval_ms(watch),
                 });
+                // Omitted when empty, so an unfiltered watch's config is what a
+                // resolver before ADR-0037 sent.
+                if !filters.is_empty() {
+                    config["filters"] = json!(filters);
+                }
                 Ok(GithubResolver::resolved(watch, config))
             }
             WatchTarget::GithubPr { repo, pr } => {
@@ -540,6 +545,7 @@ mod tests {
             id: WatchId::new(1),
             target: WatchTarget::GithubReviewRequests {
                 login: mailbox_protocol::GithubLogin::parse("octocat").unwrap(),
+                filters: mailbox_protocol::ReviewRequestFilters::default(),
             },
             interval: Duration::from_secs(60),
             state: WatchState::Desired,
@@ -551,11 +557,37 @@ mod tests {
         assert_eq!(config["topic"], "github.review-requests.octocat");
         assert_eq!(config["login"], "octocat");
         assert_eq!(config["interval_ms"], 60_000);
+        assert!(
+            config.get("filters").is_none(),
+            "an unfiltered watch's config is what a resolver before ADR-0037 sent"
+        );
         assert_eq!(pr.config.value()["kind"], "github-pr");
         assert_eq!(
             format!("{:?}", review.spec),
             format!("{:?}", pr.spec),
             "one adapter program, ADR-0030"
+        );
+    }
+
+    /// The filters reach the adapter in the shape it decodes them from.
+    #[test]
+    fn github_resolver_hands_the_adapter_its_review_request_filters() {
+        let watch = Watch {
+            id: WatchId::new(1),
+            target: WatchTarget::GithubReviewRequests {
+                login: mailbox_protocol::GithubLogin::parse("octocat").unwrap(),
+                filters: mailbox_protocol::ReviewRequestFilters::new(
+                    [mailbox_protocol::GithubRepo::parse("RelevanceAI/arg").unwrap()],
+                    mailbox_protocol::RequestRoute::Direct,
+                ),
+            },
+            interval: Duration::from_secs(60),
+            state: WatchState::Desired,
+        };
+        let resolved = DefaultResolver::default().resolve(&watch).unwrap();
+        assert_eq!(
+            resolved.config.value()["filters"],
+            json!({ "repos": ["relevanceai/arg"], "route": "direct" })
         );
     }
 

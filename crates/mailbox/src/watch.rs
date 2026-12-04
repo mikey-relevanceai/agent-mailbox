@@ -33,7 +33,8 @@
 use std::time::Duration;
 
 use mailbox_protocol::{
-    GithubLogin, GithubPr, SlackFilters, SlackWatch, Topic, TopicError, slack_bot_topic, stub_topic,
+    GithubLogin, GithubPr, ReviewRequestFilters, SlackFilters, SlackWatch, Topic, TopicError,
+    slack_bot_topic, stub_topic,
 };
 use tracing::{debug, info, warn};
 
@@ -41,8 +42,8 @@ use crate::bus::{Bus, BusError};
 use crate::clock::now_millis;
 use crate::storage::{
     FilterChange, RecordInterestOutcome, ResumeOutcome, SLACK_BOT_KEY, SessionId, Storage,
-    StorageError, SubjectBudget, SubscribeOutcome, WatchKind, WatchSpec, WatchState, WatchTarget,
-    slack_kind,
+    StorageError, SubjectBudget, SubscribeOutcome, WatchFilters, WatchKind, WatchSpec, WatchState,
+    WatchTarget, slack_kind,
 };
 use crate::supervisor::{Supervisor, SupervisorError};
 
@@ -70,18 +71,19 @@ pub enum WatchError {
     )]
     FiltersInUse {
         topic: Topic,
-        current: SlackFilters,
+        current: WatchFilters,
         other_sessions: u64,
     },
 }
 
 /// How a refusal names a watch's filters: their CLI form, or that there are none.
-fn describe_filters(filters: &SlackFilters) -> String {
-    if filters.is_empty() {
-        "no --skip filters".to_string()
-    } else {
-        let flags: Vec<String> = filters.iter().map(|f| format!("--skip {f}")).collect();
-        flags.join(" ")
+fn describe_filters(filters: &WatchFilters) -> String {
+    match filters {
+        WatchFilters::Slack(_) if filters.is_empty() => "no --skip filters".to_string(),
+        WatchFilters::ReviewRequests(_) if filters.is_empty() => {
+            "no --repo or --direct-only filters".to_string()
+        }
+        WatchFilters::Slack(_) | WatchFilters::ReviewRequests(_) => filters.to_string(),
     }
 }
 
@@ -92,9 +94,9 @@ pub struct WatchRecorded {
     pub topic: Topic,
     pub interest: u64,
     pub subscribe: SubscribeOutcome,
-    /// The filters stored on the watch after this call (ADR-0029); `None` for a
-    /// kind that has none.
-    pub skip: Option<SlackFilters>,
+    /// The filters stored on the watch after this call (ADR-0029, ADR-0037);
+    /// `None` for a kind that has none.
+    pub filters: Option<WatchFilters>,
 }
 
 /// The outcome of dropping a watch: always unsubscribes the session from the PR
@@ -286,17 +288,23 @@ pub async fn record_slack_bot(
 /// interest, and subscribe it to `github.review-requests.<login>` (design/03).
 /// The analogue of [`record`] for a person rather than a PR, keyed by
 /// `(kind, login, pr=0)`.
+///
+/// `filters` is the whole set, as `skip` is for [`record_slack`]: a re-watch
+/// with none clears them, and a change is refused while another session shares
+/// the watch (ADR-0037, carrying over ADR-0029).
 pub async fn record_review_requests(
     bus: &Bus,
     storage: &Storage,
     supervisor: &Supervisor,
     login: &GithubLogin,
+    filters: ReviewRequestFilters,
     interval: Duration,
     session: SessionId,
 ) -> Result<WatchRecorded, WatchError> {
     let spec = WatchSpec {
         target: WatchTarget::GithubReviewRequests {
             login: login.clone(),
+            filters,
         },
         interval,
     };
@@ -325,7 +333,7 @@ async fn record_watch(
 ) -> Result<WatchRecorded, WatchError> {
     // Stamp the interest's last-seen now so the TTL sweeper (card 08) has a fresh
     // liveness baseline; a re-watch refreshes it.
-    let (watch_id, interest, filter_change, skip) = match storage
+    let (watch_id, interest, filter_change, filters) = match storage
         .record_interest(spec, session.clone(), now_millis())
         .await?
     {
@@ -333,8 +341,8 @@ async fn record_watch(
             watch,
             interest,
             filter_change,
-            skip,
-        } => (watch, interest, filter_change, skip),
+            filters,
+        } => (watch, interest, filter_change, filters),
         RecordInterestOutcome::FiltersInUse {
             current,
             other_sessions,
@@ -367,7 +375,7 @@ async fn record_watch(
         topic,
         interest,
         subscribe,
-        skip,
+        filters,
     })
 }
 
@@ -762,16 +770,32 @@ mod tests {
     fn a_refusal_names_the_filters_in_force_as_flags() {
         let filter = |raw: &str| mailbox_protocol::SlackFilter::parse(raw).unwrap();
         assert_eq!(
-            describe_filters(&SlackFilters::default()),
+            describe_filters(&WatchFilters::Slack(SlackFilters::default())),
             "no --skip filters"
         );
         assert_eq!(
-            describe_filters(&SlackFilters::new(vec![
+            describe_filters(&WatchFilters::Slack(SlackFilters::new(vec![
                 filter("app=A1"),
                 filter("user=U1")
-            ])),
+            ]))),
             "--skip app=A1 --skip user=U1",
             "one flag per filter, in the canonical order, so it can be pasted back"
+        );
+        assert_eq!(
+            describe_filters(&WatchFilters::ReviewRequests(
+                ReviewRequestFilters::default()
+            )),
+            "no --repo or --direct-only filters"
+        );
+        assert_eq!(
+            describe_filters(&WatchFilters::ReviewRequests(ReviewRequestFilters::new(
+                [
+                    mailbox_protocol::GithubRepo::parse("o/b").unwrap(),
+                    mailbox_protocol::GithubRepo::parse("o/a").unwrap(),
+                ],
+                mailbox_protocol::RequestRoute::Direct,
+            ))),
+            "--repo o/a --repo o/b --direct-only"
         );
     }
 
@@ -800,7 +824,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(recorded.skip, Some(skip.clone()));
+        assert_eq!(recorded.filters, Some(WatchFilters::Slack(skip.clone())));
 
         let refused = record_slack(
             &bus,
@@ -819,7 +843,10 @@ mod tests {
                 other_sessions,
                 ..
             } => {
-                assert_eq!((current, other_sessions), (skip.clone(), 1));
+                assert_eq!(
+                    (current, other_sessions),
+                    (WatchFilters::Slack(skip.clone()), 1)
+                );
             }
             other => panic!("expected FiltersInUse, got {other:?}"),
         }
@@ -839,7 +866,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(cleared.skip, Some(SlackFilters::default()));
+        assert_eq!(
+            cleared.filters,
+            Some(WatchFilters::Slack(SlackFilters::default()))
+        );
         supervisor.shutdown().await.unwrap();
     }
 
@@ -917,6 +947,7 @@ mod tests {
                 &storage,
                 &supervisor,
                 login,
+                ReviewRequestFilters::default(),
                 interval,
                 SessionId::new(session),
             )

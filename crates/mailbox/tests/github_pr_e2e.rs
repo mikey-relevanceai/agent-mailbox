@@ -132,7 +132,7 @@ struct Daemon {
     child: Child,
     db_path: PathBuf,
     _dir: TempDir,
-    _gh_dir: TempDir,
+    gh_dir: TempDir,
 }
 
 impl Daemon {
@@ -166,7 +166,7 @@ impl Daemon {
             child,
             db_path,
             _dir: dir,
-            _gh_dir: gh_dir,
+            gh_dir,
         };
         wait_for_socket(&socket_path, Duration::from_secs(10));
         daemon
@@ -486,6 +486,204 @@ fn review_request_watch_wakes_once_per_new_request() {
     poll_until("the adapter stopped", Duration::from_secs(10), || {
         adapter_pid(&daemon, session).is_none().then_some(())
     });
+}
+
+// ==== review-request filters through the bridge (ADR-0037) ======================
+
+/// Make the fake gh answer a direct-only search from `<gh_dir>/direct`, so the
+/// two queries see different sets, as GitHub's would. The shared fake knows
+/// nothing of queries; this wrapper is the smallest thing that does.
+fn split_fake_gh_by_route(gh_dir: &Path, direct: &[(&str, u64)]) {
+    let inner = gh_dir.join("fake-gh-inner.sh");
+    std::fs::rename(gh_dir.join("fake-gh.sh"), &inner).unwrap();
+    let wrapper = gh_dir.join("fake-gh.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/usr/bin/env bash\n\
+             case \"$*\" in *user-review-requested:*) \
+             printf '%s\\n' \"$@\" >> \"$MAILBOX_FAKE_GH_DIR/search.args\"; \
+             export MAILBOX_FAKE_GH_DIR=\"$MAILBOX_FAKE_GH_DIR/direct\" ;; esac\n\
+             exec {} \"$@\"\n",
+            inner.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&wrapper, perms).unwrap();
+    std::fs::create_dir(gh_dir.join("direct")).unwrap();
+    std::fs::write(gh_dir.join("direct/search.0"), search_page(direct)).unwrap();
+}
+
+fn search_page(prs: &[(&str, u64)]) -> String {
+    let items: Vec<serde_json::Value> = prs
+        .iter()
+        .map(|(repo, number)| {
+            serde_json::json!({
+                "number": number,
+                "html_url": format!("https://github.com/{repo}/pull/{number}"),
+                "repository_url": format!("https://api.github.com/repos/{repo}"),
+                "pull_request": {},
+            })
+        })
+        .collect();
+    serde_json::json!({ "total_count": items.len(), "incomplete_results": false, "items": items })
+        .to_string()
+}
+
+/// The filters reach the adapter's query and `status`; another session cannot
+/// change them; the sole session can, which respawns the adapter, and the
+/// requests the wider query newly sees were already pending, so they do NOT
+/// wake (the baseline was taken under the old query).
+#[test]
+fn review_request_filters_narrow_the_query_and_a_change_fires_no_burst() {
+    let daemon = Daemon::start();
+    let gh_dir = daemon.gh_dir.path().to_path_buf();
+    split_fake_gh_by_route(&gh_dir, &[("RelevanceAI/arg", 1)]);
+    // What the unfiltered query sees: the arg request, and two team requests
+    // that were pending the whole time.
+    std::fs::write(
+        gh_dir.join("search.0"),
+        search_page(&[("RelevanceAI/arg", 1), ("acme/api", 7), ("acme/api", 8)]),
+    )
+    .unwrap();
+    std::fs::remove_file(gh_dir.join("search.1")).unwrap();
+
+    let watched = daemon.run_as(
+        "s1",
+        &[
+            "--json",
+            "watch",
+            "github-review-requests",
+            "octocat",
+            "--repo",
+            "RelevanceAI/arg",
+            "--direct-only",
+            "--interval",
+            "1",
+        ],
+    );
+    assert_ok(&watched, "watch with filters");
+    let filters = serde_json::json!({ "repos": ["relevanceai/arg"], "route": "direct" });
+    assert_eq!(
+        parse_json(&String::from_utf8_lossy(&watched.stdout))["filters"],
+        filters,
+        "the daemon echoes what it recorded"
+    );
+    let filtered_query =
+        "q=is:pr is:open archived:false user-review-requested:octocat repo:relevanceai/arg";
+    let args = || std::fs::read_to_string(gh_dir.join("search.args")).unwrap_or_default();
+    poll_until(
+        "the filtered query was sent",
+        Duration::from_secs(15),
+        || {
+            args()
+                .lines()
+                .any(|arg| arg == filtered_query)
+                .then_some(())
+        },
+    );
+    poll_until(
+        "the filtered baseline reached storage",
+        Duration::from_secs(10),
+        || {
+            daemon
+                .baseline_row()
+                .filter(|row| row.contains("user-review-requested"))
+        },
+    );
+
+    let status = daemon.run_as("s1", &["--json", "status"]);
+    assert_ok(&status, "status");
+    assert_eq!(
+        parse_json(&String::from_utf8_lossy(&status.stdout))["watches"][0]["filters"],
+        filters
+    );
+    let human = daemon.run_as("s1", &["status"]);
+    assert!(
+        String::from_utf8_lossy(&human.stdout)
+            .contains("only=[--repo relevanceai/arg --direct-only]"),
+        "{}",
+        String::from_utf8_lossy(&human.stdout)
+    );
+
+    // Another session asking for other filters is refused, naming the current
+    // ones, and is not subscribed.
+    let refused = daemon.run_as("s2", &["watch", "github-review-requests", "octocat"]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("--repo relevanceai/arg --direct-only"),
+        "stderr: {stderr}"
+    );
+
+    // The sole session widens them: the adapter is respawned with the new query.
+    assert_ok(
+        &daemon.run_as(
+            "s1",
+            &[
+                "watch",
+                "github-review-requests",
+                "octocat",
+                "--interval",
+                "1",
+            ],
+        ),
+        "the sole session clears its filters",
+    );
+    let unfiltered_query = "q=is:pr is:open archived:false review-requested:octocat";
+    poll_until(
+        "the unfiltered query was sent",
+        Duration::from_secs(15),
+        || {
+            (args()
+                .lines()
+                .filter(|arg| *arg == unfiltered_query)
+                .count()
+                >= 2)
+                .then_some(())
+        },
+    );
+    poll_until(
+        "the re-taken baseline reached storage",
+        Duration::from_secs(10),
+        || {
+            daemon
+                .baseline_row()
+                .filter(|row| row.contains("acme/api#8") && !row.contains("user-review"))
+        },
+    );
+    let mut fired = read_events(&daemon, "s1");
+    let watch_more = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < watch_more {
+        fired.extend(read_events(&daemon, "s1"));
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    assert!(
+        fired
+            .iter()
+            .all(|e| e["body"]["edge"] != "review_requested"),
+        "requests already pending under the wider query must not wake: {fired:?}"
+    );
+}
+
+#[test]
+fn review_request_watch_refuses_a_repo_that_could_change_the_query() {
+    let daemon = Daemon::start();
+    let out = daemon.run_as(
+        "s1",
+        &[
+            "watch",
+            "github-review-requests",
+            "octocat",
+            "--repo",
+            "o/a is:closed",
+        ],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("owner/name"), "stderr: {stderr}");
 }
 
 #[test]
