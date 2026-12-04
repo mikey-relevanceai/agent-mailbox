@@ -687,7 +687,8 @@ new to set up.
   within one poll interval of the review.
 - **Filters.** `--repo <owner/repo>` (repeatable) wakes only for those repos.
   `--direct-only` wakes only when the PR asks for you by name, not just through a
-  team you are on. A PR that asks both ways still wakes you. Both go into the search
+  team you are on. A PR that asks both ways still wakes you (seen on closed PRs; not
+  yet on an open one). Both go into the search
   itself, so a filtered-out PR costs nothing:
 
   ```bash

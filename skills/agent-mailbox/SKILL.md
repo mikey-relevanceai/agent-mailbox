@@ -105,7 +105,8 @@ mailbox watch github-review-requests GITHUB_LOGIN --repo OWNER/REPO --direct-onl
 ```
 
 `--repo` (repeatable) wakes you only for those repos. `--direct-only` wakes you only
-when the PR names that user, not when it only asks a team they are on. A misspelt
+when the PR names that user, not when it only asks a team they are on (a PR that
+does both should still wake you; that has been seen on closed PRs only). A misspelt
 repo silently matches nothing. The flags are the whole set, so watching again without
 them clears them. If another session watches the same login with different filters,
 `watch` is refused and names the filters in force: share them, or ask that session.

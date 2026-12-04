@@ -54,6 +54,10 @@ pub fn query(login: &GithubLogin, filters: &ReviewRequestFilters) -> String {
 pub struct Client {
     gh: Gh,
     query: String,
+    /// The unfiltered query for the same login: what a baseline written before
+    /// ADR-0037 (which records no query) was taken under. Built here, from the
+    /// one login, so the two cannot name different people.
+    legacy_query: String,
 }
 
 impl Client {
@@ -61,18 +65,23 @@ impl Client {
         Self {
             gh,
             query: query(login, filters),
+            legacy_query: query(login, &ReviewRequestFilters::default()),
         }
     }
 
-    /// The search query each poll sends.
     pub fn query(&self) -> &str {
         &self.query
     }
 
+    pub fn legacy_query(&self) -> &str {
+        &self.legacy_query
+    }
+
     /// Poll once: every open PR requesting the login's review that the filters
-    /// let through.
+    /// let through, stamped with the query that found them.
     pub async fn observe(&self) -> Result<Observation, GhError> {
-        collect_pages(&self.query, |page| self.fetch_page(&self.query, page)).await
+        let prs = collect_pages(|page| self.fetch_page(&self.query, page)).await?;
+        Ok(Observation::new(self.query.clone(), prs))
     }
 
     async fn fetch_page(&self, query: &str, page: u64) -> Result<String, GhError> {
@@ -98,7 +107,7 @@ impl Client {
 }
 
 /// Fetch pages from 1 until the distinct PRs collected equal the search's
-/// `total_count`, and return them as one observation.
+/// `total_count`, and return them, one per PR, in key order.
 ///
 /// The pages are separate requests, so the set can change between them. Results
 /// are sorted by PR creation time (`sort=created`), which gives a stable order
@@ -110,7 +119,7 @@ impl Client {
 /// absent for one poll, which [`crate::review_requests`] holds as `leaving`
 /// rather than forgetting — so it does not fire when it reappears. (Reasoned from
 /// the paging, not observed.)
-pub async fn collect_pages<F, Fut>(query: &str, mut fetch_page: F) -> Result<Observation, GhError>
+pub async fn collect_pages<F, Fut>(mut fetch_page: F) -> Result<Vec<RequestedPr>, GhError>
 where
     F: FnMut(u64) -> Fut,
     Fut: Future<Output = Result<String, GhError>>,
@@ -137,7 +146,7 @@ where
         }
         page += 1;
     }
-    Ok(Observation::new(query, requested.into_values()))
+    Ok(requested.into_values().collect())
 }
 
 /// One page of a `search/issues` response.
@@ -235,9 +244,9 @@ mod tests {
     }
 
     /// Drive [`collect_pages`] over canned pages, recording which were asked for.
-    async fn collect(pages: Vec<String>) -> (Result<Observation, GhError>, Vec<u64>) {
+    async fn collect(pages: Vec<String>) -> (Result<Vec<RequestedPr>, GhError>, Vec<u64>) {
         let mut asked = Vec::new();
-        let result = collect_pages("q", |page| {
+        let result = collect_pages(|page| {
             asked.push(page);
             let body = pages
                 .get(page as usize - 1)
@@ -249,8 +258,8 @@ mod tests {
         (result, asked)
     }
 
-    fn numbers(obs: &Observation) -> Vec<u64> {
-        obs.prs().map(|pr| pr.pr.number()).collect()
+    fn numbers(prs: &[RequestedPr]) -> Vec<u64> {
+        prs.iter().map(|pr| pr.pr.number()).collect()
     }
 
     #[test]

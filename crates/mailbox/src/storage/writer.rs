@@ -1904,10 +1904,11 @@ fn build_watch(
     // boundary, so "a github watch with a publish count" or "a stub watch with a
     // PR number" are rejected as corrupt and unrepresentable downstream. Only
     // this store writes these rows, and it always writes the unused column as 0
-    // (and an unused `filters` as `[]`).
-    let parsed_filters = stored_filters(kind, id, filters)?;
+    // (and an unused `filters` as `[]`). Each kind parses its own `filters`
+    // column into its own type, so a row can never fall back to "no filters".
     let target = match kind {
         WatchKind::GithubPr => {
+            no_filters(kind, id, filters)?;
             if count != 0 {
                 return Err(StorageError::Corrupt {
                     detail: format!(
@@ -1919,6 +1920,7 @@ fn build_watch(
             WatchTarget::GithubPr { repo, pr }
         }
         WatchKind::Stub => {
+            no_filters(kind, id, filters)?;
             if pr != 0 {
                 return Err(StorageError::Corrupt {
                     detail: format!("stub watch {} carries a non-zero pr {pr}", id.get()),
@@ -1951,9 +1953,7 @@ fn build_watch(
             })?;
             WatchTarget::GithubReviewRequests {
                 login,
-                filters: parsed_filters
-                    .and_then(WatchFilters::into_review_requests)
-                    .unwrap_or_default(),
+                filters: review_request_filters(id, filters)?,
             }
         }
         WatchKind::SlackBot => {
@@ -2003,10 +2003,8 @@ fn slack_watch(
     })
 }
 
-/// A Slack row's `filters` column. Only parsed filters are ever written, so one
-/// that does not parse now is corrupt, never a reason to run the watch unfiltered.
-/// Parse a row's `filters` column in its kind's vocabulary. A kind without
-/// filters must hold `[]`: anything else is corrupt, never ignored.
+/// Parse a row's `filters` column in its kind's vocabulary, for comparing a
+/// re-watch's filters with the stored ones. `None` for a kind without filters.
 fn stored_filters(
     kind: WatchKind,
     id: WatchId,
@@ -2016,30 +2014,49 @@ fn stored_filters(
         WatchKind::SlackChannel | WatchKind::SlackThread | WatchKind::SlackBot => {
             Ok(Some(WatchFilters::Slack(slack_filters(id, filters)?)))
         }
-        // `[]` is none: what every row written before ADR-0037 holds, and what
-        // `filters_column` still writes for none.
-        WatchKind::GithubReviewRequests if filters == NO_FILTERS => Ok(Some(
-            WatchFilters::ReviewRequests(ReviewRequestFilters::default()),
-        )),
-        WatchKind::GithubReviewRequests => serde_json::from_str(filters)
-            .map(|parsed| Some(WatchFilters::ReviewRequests(parsed)))
-            .map_err(|err| StorageError::Corrupt {
-                detail: format!(
-                    "github-review-requests watch {} has invalid filters: {err}",
-                    id.get()
-                ),
-            }),
-        WatchKind::GithubPr | WatchKind::Stub if filters == NO_FILTERS => Ok(None),
-        WatchKind::GithubPr | WatchKind::Stub => Err(StorageError::Corrupt {
-            detail: format!(
-                "{} watch {} carries filters {filters:?}",
-                kind.as_str(),
-                id.get()
-            ),
-        }),
+        WatchKind::GithubReviewRequests => Ok(Some(WatchFilters::ReviewRequests(
+            review_request_filters(id, filters)?,
+        ))),
+        WatchKind::GithubPr | WatchKind::Stub => no_filters(kind, id, filters).map(|()| None),
     }
 }
 
+/// A kind without filters always has `[]` written; anything else is corrupt,
+/// never ignored.
+fn no_filters(kind: WatchKind, id: WatchId, filters: &str) -> Result<(), StorageError> {
+    if filters == NO_FILTERS {
+        return Ok(());
+    }
+    Err(StorageError::Corrupt {
+        detail: format!(
+            "{} watch {} carries filters {filters:?}",
+            kind.as_str(),
+            id.get()
+        ),
+    })
+}
+
+/// A review-request row's `filters` column (ADR-0037). `[]` is none: what every
+/// row written before ADR-0037 holds, and what `filters_column` still writes for
+/// none. Anything that does not parse is corrupt, never a reason to run the watch
+/// unfiltered.
+fn review_request_filters(
+    id: WatchId,
+    filters: &str,
+) -> Result<ReviewRequestFilters, StorageError> {
+    if filters == NO_FILTERS {
+        return Ok(ReviewRequestFilters::default());
+    }
+    serde_json::from_str(filters).map_err(|err| StorageError::Corrupt {
+        detail: format!(
+            "github-review-requests watch {} has invalid filters: {err}",
+            id.get()
+        ),
+    })
+}
+
+/// A Slack row's `filters` column. Only parsed filters are ever written, so one
+/// that does not parse now is corrupt, never a reason to run the watch unfiltered.
 fn slack_filters(id: WatchId, filters: &str) -> Result<SlackFilters, StorageError> {
     serde_json::from_str(filters).map_err(|err| StorageError::Corrupt {
         detail: format!("slack watch {} has invalid filters: {err}", id.get()),

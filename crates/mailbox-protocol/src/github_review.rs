@@ -106,7 +106,9 @@ impl From<GithubLogin> for String {
     }
 }
 
-/// GitHub's own cap on a repository name's length.
+/// A bound on what an untrusted arg can make us carry. 100 is believed to be
+/// GitHub's own cap on a repo name (guessed, not checked against its docs); a
+/// longer name names no repo anyway.
 const MAX_REPO_NAME_LEN: usize = 100;
 
 /// Why a string is not an `owner/repo` this watch accepts.
@@ -121,9 +123,10 @@ pub enum GithubRepoError {
 
 /// A GitHub repository, `owner/name`, lowercased.
 ///
-/// Lowercased for the reason [`GithubLogin`] is: GitHub treats `RelevanceAI/arg`
-/// and `relevanceai/arg` as one repo, so two sessions spelling it differently are
-/// asking for the same filter, and the bridge compares filter sets (ADR-0029).
+/// Lowercased for the reason [`GithubLogin`] is: search treats `repo:RelevanceAI/…`
+/// and `repo:relevanceai/…` as one repo (measured 2026-12-04, ADR-0037), so two
+/// sessions spelling it differently are asking for the same filter, and the
+/// bridge compares filter sets (ADR-0029).
 ///
 /// Like a login, it is spliced into a search query (`repo:<owner>/<name>`), so the
 /// character rule is what keeps it inert: no space, `:` or quote can reach the
@@ -155,7 +158,6 @@ impl GithubRepo {
         Ok(Self(raw.to_ascii_lowercase()))
     }
 
-    /// `owner/name`, lowercased.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -193,8 +195,8 @@ pub enum RequestRoute {
     #[default]
     DirectOrTeam,
     /// The login by name only: GitHub's `user-review-requested:`. A PR that asks
-    /// for the login by name AND through a team still matches (measured on
-    /// 2026-12-02, ADR-0037).
+    /// for the login by name AND through a team still matches: measured on 2026-12-02
+    /// on closed PRs only, and inferred for open ones (ADR-0037).
     Direct,
 }
 

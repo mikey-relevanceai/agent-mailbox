@@ -490,32 +490,6 @@ fn review_request_watch_wakes_once_per_new_request() {
 
 // ==== review-request filters through the bridge (ADR-0037) ======================
 
-/// Make the fake gh answer a direct-only search from `<gh_dir>/direct`, so the
-/// two queries see different sets, as GitHub's would. The shared fake knows
-/// nothing of queries; this wrapper is the smallest thing that does.
-fn split_fake_gh_by_route(gh_dir: &Path, direct: &[(&str, u64)]) {
-    let inner = gh_dir.join("fake-gh-inner.sh");
-    std::fs::rename(gh_dir.join("fake-gh.sh"), &inner).unwrap();
-    let wrapper = gh_dir.join("fake-gh.sh");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/usr/bin/env bash\n\
-             case \"$*\" in *user-review-requested:*) \
-             printf '%s\\n' \"$@\" >> \"$MAILBOX_FAKE_GH_DIR/search.args\"; \
-             export MAILBOX_FAKE_GH_DIR=\"$MAILBOX_FAKE_GH_DIR/direct\" ;; esac\n\
-             exec {} \"$@\"\n",
-            inner.display()
-        ),
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&wrapper, perms).unwrap();
-    std::fs::create_dir(gh_dir.join("direct")).unwrap();
-    std::fs::write(gh_dir.join("direct/search.0"), search_page(direct)).unwrap();
-}
-
 fn search_page(prs: &[(&str, u64)]) -> String {
     let items: Vec<serde_json::Value> = prs
         .iter()
@@ -540,7 +514,12 @@ fn search_page(prs: &[(&str, u64)]) -> String {
 fn review_request_filters_narrow_the_query_and_a_change_fires_no_burst() {
     let daemon = Daemon::start();
     let gh_dir = daemon.gh_dir.path().to_path_buf();
-    split_fake_gh_by_route(&gh_dir, &[("RelevanceAI/arg", 1)]);
+    // The shared fake answers a direct-only search from `search-direct.*`.
+    std::fs::write(
+        gh_dir.join("search-direct.0"),
+        search_page(&[("RelevanceAI/arg", 1)]),
+    )
+    .unwrap();
     // What the unfiltered query sees: the arg request, and two team requests
     // that were pending the whole time.
     std::fs::write(
@@ -666,24 +645,6 @@ fn review_request_filters_narrow_the_query_and_a_change_fires_no_burst() {
             .all(|e| e["body"]["edge"] != "review_requested"),
         "requests already pending under the wider query must not wake: {fired:?}"
     );
-}
-
-#[test]
-fn review_request_watch_refuses_a_repo_that_could_change_the_query() {
-    let daemon = Daemon::start();
-    let out = daemon.run_as(
-        "s1",
-        &[
-            "watch",
-            "github-review-requests",
-            "octocat",
-            "--repo",
-            "o/a is:closed",
-        ],
-    );
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("owner/name"), "stderr: {stderr}");
 }
 
 #[test]

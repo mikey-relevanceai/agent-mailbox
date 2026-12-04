@@ -55,7 +55,12 @@ Search requests, all on 2026-12-02 as `mikey-relevanceai`:
   `relevance-api-node#25094` (closed) listed `mikey-relevanceai` in
   `requested_reviewers` and `engineering` in `requested_teams` (one REST call). It
   matched `user-review-requested:mikey-relevanceai team-review-requested:RelevanceAI/engineering`.
-  That AND query matched 4 PRs, all closed. No open PR in both sets existed to check.
+  That AND query matched 4 PRs, all closed. No open PR in both sets existed to check,
+  so for open PRs this is inferred: nothing seen suggests search treats them
+  differently.
+- **`repo:` is case-insensitive.** On 2026-12-04, `repo:relevanceai/relevance-api-node`
+  and `repo:RelevanceAI/relevance-api-node` both matched 151. The bridge lowercases
+  repos, so this matters.
 - **The 1,000-result cap is per query** (REST docs: "up to 1,000 results for each
   search"). A narrower query keeps further from it. Unfiltered, Mikey's queue is at 144.
 
@@ -159,5 +164,8 @@ Search requests, all on 2026-12-02 as `mikey-relevanceai`:
 - **Re-baseline only when the filters widen.** Narrowing can never let in an unseen
   PR, so it could keep the baseline. Telling narrowing from widening means comparing
   filter sets in the adapter, all to avoid a gap of at most one interval. Rejected.
-- **`--team <slug>` to allow specific teams.** Nobody asked for it, and
-  `team-review-requested:` matched no PR for Mikey's teams in ADR-0030. Not built.
+- **`--team <slug>` to allow specific teams.** Nobody asked for it. ADR-0030 found
+  `team-review-requested:` matching no PR for the two teams it checked on 2026-10-12.
+  By 2026-12-02 `RelevanceAI/engineering` matched 144 open relevance-api-node PRs,
+  so teams now matter.
+  But what was asked for is fewer team requests, not a choice of them. Not built.

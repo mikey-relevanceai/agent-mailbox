@@ -500,7 +500,7 @@ pub struct ReviewRequestsWatchArgs {
     #[arg(long = "repo", value_name = "OWNER/REPO", value_parser = parse_github_repo)]
     pub repos: Vec<GithubRepo>,
     /// Wake only when the PR asks for the login by name, not only through a team
-    /// it is on. A PR asking both ways still wakes.
+    /// it is on. A PR asking both ways still wakes (seen on closed PRs only).
     #[arg(long)]
     pub direct_only: bool,
 }

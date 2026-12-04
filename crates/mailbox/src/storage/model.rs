@@ -326,22 +326,6 @@ impl WatchFilters {
             WatchFilters::ReviewRequests(filters) => filters.is_empty(),
         }
     }
-
-    /// The Slack filters, if these are a Slack watch's.
-    pub fn into_slack(self) -> Option<SlackFilters> {
-        match self {
-            WatchFilters::Slack(skip) => Some(skip),
-            WatchFilters::ReviewRequests(_) => None,
-        }
-    }
-
-    /// The review-request filters, if these are a review-request watch's.
-    pub fn into_review_requests(self) -> Option<ReviewRequestFilters> {
-        match self {
-            WatchFilters::ReviewRequests(filters) => Some(filters),
-            WatchFilters::Slack(_) => None,
-        }
-    }
 }
 
 /// The filters as the flags that would set them (`--skip …` or `--repo … --direct-only`);

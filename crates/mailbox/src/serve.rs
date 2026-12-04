@@ -1282,3 +1282,46 @@ mod expiry_tests {
         assert!(expiry_cutoff(10_000, Duration::MAX) < 0);
     }
 }
+
+#[cfg(test)]
+mod watched_tests {
+    use super::*;
+    use mailbox::storage::SubscribeOutcome;
+
+    fn recorded(filters: Option<WatchFilters>) -> WatchRecorded {
+        WatchRecorded {
+            topic: Topic::parse("github.review-requests.octocat").unwrap(),
+            interest: 1,
+            subscribe: SubscribeOutcome::AlreadySubscribed,
+            filters,
+        }
+    }
+
+    /// Each vocabulary is echoed in its own field, and a kind without filters
+    /// echoes neither: the CLI's old-daemon check reads exactly these.
+    #[test]
+    fn the_reply_echoes_filters_in_their_own_field() {
+        let review = ReviewRequestFilters::new(
+            [mailbox_protocol::GithubRepo::parse("o/r").unwrap()],
+            mailbox_protocol::RequestRoute::Direct,
+        );
+        for (stored, want_skip, want_filters) in [
+            (None, None, None),
+            (
+                Some(WatchFilters::Slack(SlackFilters::default())),
+                Some(SlackFilters::default()),
+                None,
+            ),
+            (
+                Some(WatchFilters::ReviewRequests(review.clone())),
+                None,
+                Some(review.clone()),
+            ),
+        ] {
+            let Response::Watched { skip, filters, .. } = watched(recorded(stored)) else {
+                panic!("expected Watched");
+            };
+            assert_eq!((skip, filters), (want_skip, want_filters));
+        }
+    }
+}

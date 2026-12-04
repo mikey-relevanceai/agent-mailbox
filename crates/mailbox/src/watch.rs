@@ -358,6 +358,7 @@ async fn record_watch(
         topic = topic.as_str(),
         interest,
         filter_change = ?filter_change,
+        filters = %filters.as_ref().map(ToString::to_string).unwrap_or_default(),
         "attached session interest to watch"
     );
     let subscribe = subscribe_one(bus, session, &topic).await?;

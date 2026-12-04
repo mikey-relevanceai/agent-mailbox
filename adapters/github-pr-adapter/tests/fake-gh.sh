@@ -8,6 +8,9 @@
 # fixtures. Fixtures live in $MAILBOX_FAKE_GH_DIR named `<seq>.<i>` where
 # seq is one of pr, reviews, issue_comments, thread_comments, search. Every
 # `search` invocation's argv is appended to `search.args`, one argument per line.
+# A direct-only search (`user-review-requested:` in its query) reads the
+# `search-direct` sequence instead when a `search-direct.0` fixture exists, so a
+# test can give the two queries different sets, as GitHub would.
 #
 # List endpoints answer like api.github.com under `--include`: a status line, an
 # ETag (a checksum of the fixture), then the body; and `304 Not Modified` with
@@ -22,7 +25,11 @@ case "${1:-}" in
       */pulls/*/reviews) key="reviews" ;;
       */issues/*/comments) key="issue_comments" ;;
       */pulls/*/comments) key="thread_comments" ;;
-      search/issues) key="search"; printf '%s\n' "$@" >> "$dir/search.args" ;;
+      search/issues)
+        key="search"; printf '%s\n' "$@" >> "$dir/search.args"
+        if [ -e "$dir/search-direct.0" ]; then
+          case "$*" in *user-review-requested:*) key="search-direct" ;; esac
+        fi ;;
       *) echo "fake-gh: unknown api path ${2:-}" >&2; exit 2 ;;
     esac ;;
   *) echo "fake-gh: unsupported invocation: $*" >&2; exit 2 ;;
@@ -51,7 +58,7 @@ case "$directive" in
   @AUTH) echo "gh: To get started with GitHub CLI, please run: gh auth login" >&2; exit 4 ;;
   @RATE) echo "gh: API rate limit exceeded for user ID 1" >&2; exit 1 ;;
 esac
-if [ "$key" = pr ] || [ "$key" = search ]; then cat "$f"; exit 0; fi
+case "$key" in pr|search|search-direct) cat "$f"; exit 0 ;; esac
 # A list endpoint, called with --include: answer like api.github.com. The tag is a
 # checksum of the body, weak on a 200 and strong on a 304 as GitHub sends them,
 # and each answer's status is appended to billing.<key>.

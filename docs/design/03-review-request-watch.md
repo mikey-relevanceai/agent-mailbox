@@ -51,9 +51,10 @@ By 2026-12-02 the team requests dominated his queue, so the watch gained filters
 ([ADR-0037](../adr/0037-review-request-filters-narrow-the-search.md), see
 [Filters](#filters) below). For him, on
 2026-10-12, both matched the same 13 PRs, and `team-review-requested:` matched 0
-PRs, open or closed, for either of his two teams (measured;
+PRs, open or closed, for the two teams checked then (measured;
 [ADR-0030](../adr/0030-review-requests-are-a-mode-of-the-github-adapter.md) has the
-numbers). So the difference has not shown up in his data. `archived:false` drops PRs nobody can review.
+numbers). By 2026-12-02 all 144 pending requests came through a team and none
+named him (measured; ADR-0037). `archived:false` drops PRs nobody can review.
 
 The notifications API was the alternative. It was measured and rejected: it had a
 thread for 1 of the 13 pending requests, and that thread's reason was `mention`.
@@ -108,8 +109,9 @@ narrow the search query itself, so a PR they exclude is never fetched:
 | `--repo <owner/repo>`, repeatable | one `repo:<owner/repo>` each; they OR together | only these repos count (an allow list); none = every repo |
 | `--direct-only` | `user-review-requested:<login>` replaces `review-requested:<login>` | only requests that name the login; a PR that also requests a team still counts |
 
-Both behaviours in the third column were measured with real searches on 2026-12-02.
-So was a third: GitHub silently ignores a `repo:` that names no repo, so a misspelt
+The OR across `repo:` was measured with real searches on 2026-12-02. That a PR
+asking both ways still counts was measured on closed PRs only, because no open PR
+asked both ways then; for open PRs it is inferred. A third behaviour was measured: GitHub silently ignores a `repo:` that names no repo, so a misspelt
 `--repo` matches nothing. ADR-0037 has the numbers.
 
 - **Types.** `GithubRepo` (`mailbox-protocol::github_review`) is `<login>/<name>`,

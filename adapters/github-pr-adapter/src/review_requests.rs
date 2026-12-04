@@ -58,7 +58,7 @@ impl RequestedPr {
 /// and the search query that found them. A set by construction, keyed as the
 /// baseline is, so the same PR cannot be counted twice however the observation
 /// was built.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
     query: String,
     requested: BTreeMap<String, RequestedPr>,
@@ -127,11 +127,11 @@ impl Baseline {
         }
     }
 
-    /// Whether this baseline describes the set `query` finds, so diffing a poll
-    /// of `query` against it fires only real entries. `legacy` is the query a
-    /// baseline with no recorded query was taken under.
-    pub fn answers(&self, query: &str, legacy: &str) -> bool {
-        self.query.as_deref().unwrap_or(legacy) == query
+    /// Whether this baseline describes the set `current` finds, so diffing a
+    /// poll of `current` against it fires only real entries. `legacy` is the
+    /// query a baseline with no recorded query was taken under.
+    pub fn answers(&self, current: &str, legacy: &str) -> bool {
+        self.query.as_deref().unwrap_or(legacy) == current
     }
 
     pub fn knows(&self, key: &str) -> bool {
@@ -262,8 +262,12 @@ mod tests {
         let base = Baseline::from_observation(&obs(&[pr("o/r", 1)]));
         let (base, _) = apply(&base, &obs(&[]));
         let (base, _) = apply(&base, &obs(&[]));
-        assert!(
-            base.requested.is_empty() && base.leaving.is_empty(),
+        assert_eq!(
+            base,
+            Baseline {
+                query: Some(QUERY.to_string()),
+                ..Baseline::default()
+            },
             "forgotten after two absent polls"
         );
         let (_, edges) = apply(&base, &obs(&[pr("o/r", 1)]));
@@ -335,6 +339,18 @@ mod tests {
         assert_eq!(old.query, None);
         assert!(old.answers(LEGACY, LEGACY));
         assert!(!old.answers(FILTERED, LEGACY));
+    }
+
+    /// The first diff against a baseline with no query records the query, so a
+    /// pre-ADR-0037 baseline upgrades itself on the next persisted write.
+    #[test]
+    fn a_diff_stamps_the_baseline_with_the_observations_query() {
+        let old: Baseline =
+            serde_json::from_value(json!({ "requested": ["o/r#1"], "leaving": [] })).unwrap();
+        let (next, edges) = apply(&old, &obs(&[pr("o/r", 1)]));
+        assert!(edges.is_empty());
+        assert_eq!(next.query.as_deref(), Some(QUERY));
+        assert_ne!(next, old, "so the poll loop persists it");
     }
 
     /// The subject's link is bounded (ADR-0022); a URL past the bound is dropped,

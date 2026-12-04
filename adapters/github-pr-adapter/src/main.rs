@@ -296,11 +296,8 @@ async fn run() -> Result<(), AdapterError> {
                 filters = %filters,
                 topic = topic.as_str()
             );
-            let legacy_query = review_search::query(&login, &ReviewRequestFilters::default());
-            let watcher = ReviewRequestsWatcher::new(
-                review_search::Client::new(gh, &login, &filters),
-                legacy_query,
-            );
+            let watcher =
+                ReviewRequestsWatcher::new(review_search::Client::new(gh, &login, &filters));
             poll_loop(&watcher, topic, interval, config.baseline, config.max_polls)
                 .instrument(span)
                 .await
@@ -330,8 +327,9 @@ async fn poll_loop<W: Watcher>(
 
     // The injected baseline: Some(..) means "resume, diff against it"; None means
     // "first poll baselines and publishes nothing".
-    let mut baseline: Option<W::Baseline> = parse_injected_baseline(injected_baseline)
-        .filter(|baseline| watcher.resumes_from(baseline));
+    let injected: Option<W::Baseline> = parse_injected_baseline(injected_baseline);
+    let had_baseline = injected.is_some();
+    let mut baseline = injected.filter(|baseline| watcher.resumes_from(baseline));
 
     // First tick fires immediately (fast, deterministic first poll for tests);
     // subsequent ticks honour `interval`. Skip missed ticks rather than bursting.
@@ -341,6 +339,7 @@ async fn poll_loop<W: Watcher>(
     info!(
         interval_ms = interval.as_millis() as u64,
         resuming = baseline.is_some(),
+        discarded_baseline = had_baseline && baseline.is_none(),
         max_polls,
         "github adapter started"
     );

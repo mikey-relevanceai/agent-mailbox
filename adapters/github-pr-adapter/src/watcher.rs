@@ -108,17 +108,11 @@ impl Watcher for PrWatcher {
 /// (design/03).
 pub struct ReviewRequestsWatcher {
     client: review_search::Client,
-    /// The query a baseline with none recorded was taken under: the unfiltered
-    /// one, the only query the adapter ran before filters (ADR-0037).
-    legacy_query: String,
 }
 
 impl ReviewRequestsWatcher {
-    pub fn new(client: review_search::Client, legacy_query: String) -> Self {
-        Self {
-            client,
-            legacy_query,
-        }
+    pub fn new(client: review_search::Client) -> Self {
+        Self { client }
     }
 }
 
@@ -135,10 +129,11 @@ impl Watcher for ReviewRequestsWatcher {
     /// Diffing against it would wake for every PR the new filters let in that
     /// the old ones kept out, all of them already pending.
     fn resumes_from(&self, baseline: &Self::Baseline) -> bool {
-        let answers = baseline.answers(self.client.query(), &self.legacy_query);
+        let legacy = self.client.legacy_query();
+        let answers = baseline.answers(self.client.query(), legacy);
         if !answers {
             info!(
-                baseline_query = baseline.query.as_deref().unwrap_or(&self.legacy_query),
+                baseline_query = baseline.query.as_deref().unwrap_or(legacy),
                 query = self.client.query(),
                 "the persisted baseline was taken under other filters; re-baselining silently"
             );
