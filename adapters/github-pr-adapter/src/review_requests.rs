@@ -72,11 +72,6 @@ impl Observation {
         }
     }
 
-    /// The search query this set answers.
-    pub fn query(&self) -> &str {
-        &self.query
-    }
-
     /// The PRs, in key order.
     pub fn prs(&self) -> impl Iterator<Item = &RequestedPr> {
         self.requested.values()
