@@ -65,17 +65,19 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use mailbox_protocol::{
-    AdapterId, GithubLogin, GithubPr, SlackFilters, SlackWatch, Subject, Timestamp, Topic,
+    AdapterId, GithubLogin, GithubPr, ReviewRequestFilters, SlackFilters, SlackWatch, Subject,
+    Timestamp, Topic,
 };
 
 use mailbox::bus::Bus;
 use mailbox::resolver::DefaultResolver;
 use mailbox::storage::{
-    HistoryScope, SessionId, Storage, StorageConfig, SubscribeKind, history_cutoff,
+    HistoryScope, SessionId, Storage, StorageConfig, SubscribeKind, WatchFilters, history_cutoff,
 };
 use mailbox::supervisor::{RestartPolicy, Supervisor, reconcile_startup};
 use mailbox::wake::Waker;
 use mailbox::watch::PushWakes;
+use mailbox::watch::WatchRecorded;
 
 use crate::control::{
     AgentSummary, GithubPrTarget, HistoryEvent, Request, Response, StatusReport, TopicStatus,
@@ -716,7 +718,19 @@ async fn dispatch(ctx: &Ctx, request: Request) -> Response {
             session,
             login,
             interval_secs,
-        } => watch_review_requests(bus, storage, supervisor, session, login, interval_secs).await,
+            filters,
+        } => {
+            watch_review_requests(
+                bus,
+                storage,
+                supervisor,
+                session,
+                login,
+                filters,
+                interval_secs,
+            )
+            .await
+        }
         Request::UnwatchReviewRequests { session, login } => {
             unwatch_review_requests(bus, storage, supervisor, session, login).await
         }
@@ -939,13 +953,7 @@ async fn watch(
     )
     .await
     {
-        Ok(recorded) => Response::Watched {
-            topic: recorded.topic,
-            interest: recorded.interest,
-            subscribe: recorded.subscribe.into(),
-            skip: recorded.skip,
-            push_topic: recorded.push_topic,
-        },
+        Ok(recorded) => watched(recorded),
         Err(err) => Response::error(err.to_string()),
     }
 }
@@ -994,13 +1002,7 @@ async fn watch_stub(
     )
     .await
     {
-        Ok(recorded) => Response::Watched {
-            topic: recorded.topic,
-            interest: recorded.interest,
-            subscribe: recorded.subscribe.into(),
-            skip: recorded.skip,
-            push_topic: recorded.push_topic,
-        },
+        Ok(recorded) => watched(recorded),
         Err(err) => Response::error(err.to_string()),
     }
 }
@@ -1043,13 +1045,7 @@ async fn watch_slack(
     )
     .await
     {
-        Ok(recorded) => Response::Watched {
-            topic: recorded.topic,
-            interest: recorded.interest,
-            subscribe: recorded.subscribe.into(),
-            skip: recorded.skip,
-            push_topic: recorded.push_topic,
-        },
+        Ok(recorded) => watched(recorded),
         Err(err) => Response::error(err.to_string()),
     }
 }
@@ -1080,13 +1076,7 @@ async fn watch_slack_bot(
     skip: SlackFilters,
 ) -> Response {
     match mailbox::watch::record_slack_bot(bus, storage, supervisor, skip, session).await {
-        Ok(recorded) => Response::Watched {
-            topic: recorded.topic,
-            interest: recorded.interest,
-            subscribe: recorded.subscribe.into(),
-            skip: recorded.skip,
-            push_topic: recorded.push_topic,
-        },
+        Ok(recorded) => watched(recorded),
         Err(err) => Response::error(err.to_string()),
     }
 }
@@ -1107,6 +1097,25 @@ async fn unwatch_slack_bot(
     }
 }
 
+/// The reply to a recorded watch. It echoes the filters stored, in the field
+/// for their vocabulary, so the CLI can tell this daemon from one too old to
+/// know them (ADR-0029, ADR-0037).
+fn watched(recorded: WatchRecorded) -> Response {
+    let (skip, filters) = match recorded.filters {
+        Some(WatchFilters::Slack(skip)) => (Some(skip), None),
+        Some(WatchFilters::ReviewRequests(filters)) => (None, Some(filters)),
+        None => (None, None),
+    };
+    Response::Watched {
+        topic: recorded.topic,
+        interest: recorded.interest,
+        subscribe: recorded.subscribe.into(),
+        skip,
+        filters,
+        push_topic: recorded.push_topic,
+    }
+}
+
 /// Thin translation over [`mailbox::watch::record_review_requests`].
 async fn watch_review_requests(
     bus: &Bus,
@@ -1114,6 +1123,7 @@ async fn watch_review_requests(
     supervisor: &Supervisor,
     session: SessionId,
     login: GithubLogin,
+    filters: ReviewRequestFilters,
     interval_secs: u64,
 ) -> Response {
     match mailbox::watch::record_review_requests(
@@ -1121,18 +1131,13 @@ async fn watch_review_requests(
         storage,
         supervisor,
         &login,
+        filters,
         Duration::from_secs(interval_secs),
         session,
     )
     .await
     {
-        Ok(recorded) => Response::Watched {
-            topic: recorded.topic,
-            interest: recorded.interest,
-            subscribe: recorded.subscribe.into(),
-            skip: recorded.skip,
-            push_topic: recorded.push_topic,
-        },
+        Ok(recorded) => watched(recorded),
         Err(err) => Response::error(err.to_string()),
     }
 }
@@ -1291,5 +1296,55 @@ mod expiry_tests {
     fn an_absurd_retention_expires_nothing_rather_than_wrapping() {
         assert_eq!(expiry_cutoff(10_000, Duration::MAX), 10_000 - i64::MAX);
         assert!(expiry_cutoff(10_000, Duration::MAX) < 0);
+    }
+}
+
+#[cfg(test)]
+mod watched_tests {
+    use super::*;
+    use mailbox::storage::SubscribeOutcome;
+
+    fn recorded(filters: Option<WatchFilters>) -> WatchRecorded {
+        WatchRecorded {
+            topic: Topic::parse("github.review-requests.octocat").unwrap(),
+            interest: 1,
+            subscribe: SubscribeOutcome::AlreadySubscribed,
+            filters,
+            push_topic: None,
+        }
+    }
+
+    /// Each vocabulary is echoed in its own field, and a kind without filters
+    /// echoes neither: the CLI's old-daemon check reads exactly these.
+    #[test]
+    fn the_reply_echoes_filters_in_their_own_field() {
+        let review = ReviewRequestFilters::new(
+            [mailbox_protocol::GithubRepo::parse("o/r").unwrap()],
+            mailbox_protocol::RequestRoute::Direct,
+        );
+        for (stored, want_skip, want_filters) in [
+            (None, None, None),
+            (
+                Some(WatchFilters::Slack(SlackFilters::default())),
+                Some(SlackFilters::default()),
+                None,
+            ),
+            (
+                Some(WatchFilters::ReviewRequests(review.clone())),
+                None,
+                Some(review.clone()),
+            ),
+            // None set is still echoed: the CLI reads a missing echo as an old daemon.
+            (
+                Some(WatchFilters::ReviewRequests(ReviewRequestFilters::default())),
+                None,
+                Some(ReviewRequestFilters::default()),
+            ),
+        ] {
+            let Response::Watched { skip, filters, .. } = watched(recorded(stored)) else {
+                panic!("expected Watched");
+            };
+            assert_eq!((skip, filters), (want_skip, want_filters));
+        }
     }
 }

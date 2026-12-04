@@ -43,11 +43,11 @@ pub use error::StorageError;
 // the cursor type without reaching into `mailbox-protocol` directly.
 pub use mailbox_protocol::Cursor;
 pub use model::{
-    EndSessionOutcome, ExpiredSuspensions, FilterChange, HistoryEntry, HistoryScope,
+    EndSessionOutcome, ExpiredSuspensions, FilterChange, HistoryEntry, HistoryScope, NO_FILTERS,
     NoHistoryScope, Pid, ReadPage, RecordInterestOutcome, ResumeOutcome, SLACK_BOT_KEY,
     SessionDigest, SessionId, SubjectBudget, SubscribeKind, SubscribeOutcome, TopicDigest,
-    TopicSummary, Watch, WatchId, WatchKind, WatchSpec, WatchState, WatchTarget, history_cutoff,
-    slack_kind,
+    TopicSummary, Watch, WatchFilters, WatchId, WatchKind, WatchSpec, WatchState, WatchTarget,
+    history_cutoff, slack_kind,
 };
 // The one permitted read-only side connection (ADR-0003), used by the wake
 // waiter. Crate-private like its `Command` sibling — its only consumer is the

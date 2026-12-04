@@ -8,12 +8,15 @@
 //! ([`WatchSpec`]) separate from the read model ([`Watch`]) so callers cannot
 //! invent an id or a lifecycle state for a watch that does not exist yet.
 
+use std::fmt;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use mailbox_protocol::{Cursor, Event, GithubLogin, GithubPr, Offset, SlackFilters, SlackWatch};
+use mailbox_protocol::{
+    Cursor, Event, GithubLogin, GithubPr, Offset, ReviewRequestFilters, SlackFilters, SlackWatch,
+};
 // The session identity is shared with the harness, so it lives in the protocol
 // crate (see `mailbox_protocol::session`). Re-exported here so the many existing
 // `mailbox::storage::SessionId` call sites keep working unchanged.
@@ -165,7 +168,14 @@ pub enum WatchTarget {
     },
     /// The review requests of one GitHub user (design/03). Stored with the login
     /// in the `repo` column and `0` in the others, as a stub stores its label.
-    GithubReviewRequests { login: GithubLogin },
+    ///
+    /// `filters` narrow the search (ADR-0037). Like a Slack watch's `skip`, they
+    /// are what the adapter is told to do, not part of the watch's identity: one
+    /// login is one watch and one topic, whatever its filters.
+    GithubReviewRequests {
+        login: GithubLogin,
+        filters: ReviewRequestFilters,
+    },
     /// Every @mention of the Slack app's bot and every DM to it (design/04).
     /// There is one per bridge, so its `repo` column holds the fixed
     /// [`SLACK_BOT_KEY`]. Slack pushes to it, so its interval is always zero.
@@ -214,7 +224,7 @@ impl WatchTarget {
             WatchTarget::GithubPr { repo, .. } => repo.clone(),
             WatchTarget::Stub { label, .. } => label.clone(),
             WatchTarget::Slack { watch, .. } => watch.key(),
-            WatchTarget::GithubReviewRequests { login } => login.to_string(),
+            WatchTarget::GithubReviewRequests { login, .. } => login.to_string(),
             WatchTarget::SlackBot { .. } => SLACK_BOT_KEY.to_string(),
         }
     }
@@ -254,7 +264,32 @@ impl WatchTarget {
         }
     }
 
-    /// The watch's filters, for the kinds that have any.
+    /// The watch's filters, in whichever vocabulary its kind has; `None` for the
+    /// kinds that have none.
+    pub fn filters(&self) -> Option<WatchFilters> {
+        match self {
+            WatchTarget::Slack { skip, .. } | WatchTarget::SlackBot { skip } => {
+                Some(WatchFilters::Slack(skip.clone()))
+            }
+            WatchTarget::GithubReviewRequests { filters, .. } => {
+                Some(WatchFilters::ReviewRequests(filters.clone()))
+            }
+            WatchTarget::GithubPr { .. } | WatchTarget::Stub { .. } => None,
+        }
+    }
+
+    /// A review-request watch's filters.
+    pub fn review_filters(&self) -> Option<&ReviewRequestFilters> {
+        match self {
+            WatchTarget::GithubReviewRequests { filters, .. } => Some(filters),
+            WatchTarget::GithubPr { .. }
+            | WatchTarget::Stub { .. }
+            | WatchTarget::Slack { .. }
+            | WatchTarget::SlackBot { .. } => None,
+        }
+    }
+
+    /// A Slack watch's filters.
     pub fn skip(&self) -> Option<&SlackFilters> {
         match self {
             WatchTarget::Slack { skip, .. } | WatchTarget::SlackBot { skip } => Some(skip),
@@ -264,18 +299,63 @@ impl WatchTarget {
         }
     }
 
-    /// The `filters` column: the Slack filters as a JSON array, `[]` for the
-    /// kinds that have none. This is `SlackFilters`' serde form, so that form is
-    /// now persisted: changing it is a schema migration, and a row an older
-    /// reader cannot parse fails as corrupt rather than running unfiltered.
+    /// The `filters` column: the Slack filters as a JSON array, a review-request
+    /// watch's as a JSON object, and `[]` for none. These are the filter types'
+    /// serde forms, so those forms are persisted: changing one is a schema
+    /// migration, and a row an older reader cannot parse fails as corrupt rather
+    /// than running unfiltered.
+    ///
+    /// A review-request watch with no filters writes `[]`, not `{}`, so its row
+    /// is byte-for-byte what a daemon from before ADR-0037 wrote and still reads.
     pub fn filters_column(&self) -> String {
         match self {
-            WatchTarget::GithubPr { .. }
-            | WatchTarget::Stub { .. }
-            | WatchTarget::GithubReviewRequests { .. } => "[]".to_string(),
+            WatchTarget::GithubPr { .. } | WatchTarget::Stub { .. } => NO_FILTERS.to_string(),
+            WatchTarget::GithubReviewRequests { filters, .. } if filters.is_empty() => {
+                NO_FILTERS.to_string()
+            }
+            WatchTarget::GithubReviewRequests { filters, .. } => {
+                serde_json::to_string(filters).expect("review-request filters always serialize")
+            }
             WatchTarget::Slack { skip, .. } | WatchTarget::SlackBot { skip } => {
                 serde_json::to_string(skip).expect("Slack filters always serialize")
             }
+        }
+    }
+}
+
+/// The `filters` column of a watch with none.
+pub const NO_FILTERS: &str = "[]";
+
+/// A watch's filters, in its kind's vocabulary (ADR-0029, ADR-0037). One type
+/// so the shared-filters rule (refuse a change other sessions would hear) is
+/// written once for every kind that has filters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchFilters {
+    /// `--skip`: a deny list applied to each message.
+    Slack(SlackFilters),
+    /// `--repo` / `--direct-only`: a narrower search.
+    ReviewRequests(ReviewRequestFilters),
+}
+
+impl WatchFilters {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            WatchFilters::Slack(skip) => skip.is_empty(),
+            WatchFilters::ReviewRequests(filters) => filters.is_empty(),
+        }
+    }
+}
+
+/// The filters as the flags that would set them (`--skip …` or `--repo … --direct-only`);
+/// empty for none.
+impl fmt::Display for WatchFilters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WatchFilters::Slack(skip) => {
+                let flags: Vec<String> = skip.iter().map(|f| format!("--skip {f}")).collect();
+                f.write_str(&flags.join(" "))
+            }
+            WatchFilters::ReviewRequests(filters) => write!(f, "{filters}"),
         }
     }
 }
@@ -319,12 +399,12 @@ pub enum RecordInterestOutcome {
         filter_change: FilterChange,
         /// The filters now stored on the watch, read back after the write;
         /// `None` for a kind that has none.
-        skip: Option<SlackFilters>,
+        filters: Option<WatchFilters>,
     },
     /// Nothing was written: the watch has different filters and other sessions
     /// are interested in it. `current` is the filter set it has.
     FiltersInUse {
-        current: SlackFilters,
+        current: WatchFilters,
         other_sessions: u64,
     },
 }

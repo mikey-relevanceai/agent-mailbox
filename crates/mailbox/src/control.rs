@@ -39,7 +39,7 @@ use serde_json::Value;
 
 use mailbox_protocol::{
     AdapterId, Event, EventId, GithubLogin, IncompatibleVersion, Offset, PROTOCOL_VERSION,
-    SlackFilters, SlackWatch, Subject, Topic, check_version, inbox_topic,
+    ReviewRequestFilters, SlackFilters, SlackWatch, Subject, Topic, check_version, inbox_topic,
 };
 
 use mailbox::storage::{
@@ -160,6 +160,11 @@ pub enum Request {
         session: SessionId,
         login: GithubLogin,
         interval_secs: u64,
+        /// Which requests count (ADR-0037). The whole set: none clears the
+        /// watch's filters. Defaulted so a frame from a CLI that predates them
+        /// still decodes, as a watch with none.
+        #[serde(default, skip_serializing_if = "ReviewRequestFilters::is_empty")]
+        filters: ReviewRequestFilters,
     },
     /// Drop `session`'s interest in a review-request watch and unsubscribe it.
     UnwatchReviewRequests {
@@ -296,6 +301,11 @@ pub enum Response {
         /// with `None` here. `None` too for a kind that has no filters.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         skip: Option<SlackFilters>,
+        /// A review-request watch's stored filters, echoed for the same reason
+        /// as `skip` (ADR-0037). `None` for every other kind, and from a daemon
+        /// that predates them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filters: Option<ReviewRequestFilters>,
         /// The push topic the session is now subscribed to (ADR-0036), so the
         /// CLI can tell a daemon that subscribed it from one too old to know
         /// `pushes`, which ignores the field and replies without this.
@@ -745,6 +755,10 @@ pub struct WatchStatus {
     /// omitted for a kind that has no filters at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skip: Option<SlackFilters>,
+    /// A review-request watch's filters (ADR-0037): `{}` for none, and omitted
+    /// for every other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<ReviewRequestFilters>,
 }
 
 impl From<WatchEntry> for WatchStatus {
@@ -752,6 +766,7 @@ impl From<WatchEntry> for WatchStatus {
         // Project the sum-typed target back onto the flat wire fields (the wire
         // mirrors the flat storage row): kind + repo/label + pr.
         let skip = entry.target.skip().cloned();
+        let filters = entry.target.review_filters().cloned();
         WatchStatus {
             kind: entry.target.kind().into(),
             repo: entry.target.repo_column(),
@@ -760,6 +775,7 @@ impl From<WatchEntry> for WatchStatus {
             interest: entry.interest,
             state: entry.state.into(),
             skip,
+            filters,
         }
     }
 }
@@ -871,6 +887,16 @@ mod tests {
             session: SessionId::new("s1"),
             login: GithubLogin::parse("octocat").unwrap(),
             interval_secs: 60,
+            filters: ReviewRequestFilters::default(),
+        });
+        round_trip_request(Request::WatchReviewRequests {
+            session: SessionId::new("s1"),
+            login: GithubLogin::parse("octocat").unwrap(),
+            interval_secs: 60,
+            filters: ReviewRequestFilters::new(
+                [mailbox_protocol::GithubRepo::parse("RelevanceAI/arg").unwrap()],
+                mailbox_protocol::RequestRoute::Direct,
+            ),
         });
         round_trip_request(Request::UnwatchReviewRequests {
             session: SessionId::new("s1"),
@@ -1000,12 +1026,52 @@ mod tests {
             interest: 1,
             state: WatchStateWire::Desired,
             skip: None,
+            filters: None,
         };
         let value: serde_json::Value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["state"], "desired");
         assert_eq!(value["kind"], "github-pr");
         assert!(value.get("pid").is_none(), "desired watch carries no pid");
         assert!(value.get("skip").is_none(), "no filters, no key");
+        assert!(value.get("filters").is_none(), "no filters, no key");
+    }
+
+    /// A review-request watch's filters reach `status`, `{}` for none, so "no
+    /// filters" is distinguishable from "a kind without filters" (ADR-0037).
+    #[test]
+    fn a_review_request_status_row_carries_its_filters() {
+        let entry = |filters: ReviewRequestFilters| WatchEntry {
+            target: mailbox::storage::WatchTarget::GithubReviewRequests {
+                login: GithubLogin::parse("octocat").unwrap(),
+                filters,
+            },
+            interval: std::time::Duration::from_secs(60),
+            interest: 1,
+            state: WatchState::Desired,
+        };
+        let none = serde_json::to_value(WatchStatus::from(entry(ReviewRequestFilters::default())))
+            .unwrap();
+        assert_eq!(none["filters"], serde_json::json!({}));
+        assert!(none.get("skip").is_none());
+        let arg = ReviewRequestFilters::new(
+            [mailbox_protocol::GithubRepo::parse("RelevanceAI/arg").unwrap()],
+            mailbox_protocol::RequestRoute::Direct,
+        );
+        let some = serde_json::to_value(WatchStatus::from(entry(arg))).unwrap();
+        assert_eq!(
+            some["filters"],
+            serde_json::json!({ "repos": ["relevanceai/arg"], "route": "direct" })
+        );
+    }
+
+    /// A CLI from before ADR-0037 sends no `filters`: a watch with none.
+    #[test]
+    fn an_old_review_request_frame_has_no_filters() {
+        let old = r#"{"version":1,"op":"watch_review_requests","session":"s","login":"octocat","interval_secs":60}"#;
+        match decode_frame::<Request>(old).unwrap() {
+            Request::WatchReviewRequests { filters, .. } => assert!(filters.is_empty()),
+            other => panic!("expected WatchReviewRequests, got {other:?}"),
+        }
     }
 
     fn app_posts() -> SlackFilters {
@@ -1103,6 +1169,7 @@ mod tests {
                 baseline: Some(Offset(4)),
             },
             skip: None,
+            filters: None,
             push_topic: Some(Topic::parse("github.pr-push.o/r#1").unwrap()),
         };
         let line = encode_frame(&resp).unwrap();

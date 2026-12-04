@@ -3,8 +3,9 @@
 //!
 //! A poll asks GitHub's search for every open PR with a pending review request
 //! for the login (`review-requested:<login>`, which includes a request to a team
-//! the login is on; [`crate::review_search`] does the asking). This module is the
-//! pure half: what the set is and what an entry into it fires.
+//! the login is on, narrowed by the watch's filters — ADR-0037;
+//! [`crate::review_search`] does the asking). This module is the pure half: what
+//! the set is and what an entry into it fires.
 //!
 //! The watch is **edge-triggered on entries into that set**: a PR that appears
 //! wakes the subscriber; a PR that leaves (reviewed, closed, request withdrawn)
@@ -53,17 +54,20 @@ impl RequestedPr {
     }
 }
 
-/// What one poll saw: every open PR currently requesting the login's review.
-/// A set by construction, keyed as the baseline is, so the same PR cannot be
-/// counted twice however the observation was built.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// What one poll saw: every open PR currently requesting the login's review,
+/// and the search query that found them. A set by construction, keyed as the
+/// baseline is, so the same PR cannot be counted twice however the observation
+/// was built.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
+    query: String,
     requested: BTreeMap<String, RequestedPr>,
 }
 
 impl Observation {
-    pub fn new(prs: impl IntoIterator<Item = RequestedPr>) -> Self {
+    pub fn new(query: impl Into<String>, prs: impl IntoIterator<Item = RequestedPr>) -> Self {
         Self {
+            query: query.into(),
             requested: prs.into_iter().map(|pr| (pr.key(), pr)).collect(),
         }
     }
@@ -101,6 +105,15 @@ pub struct Baseline {
     /// missing them too.
     #[serde(default)]
     pub leaving: BTreeSet<String>,
+    /// The search query the sets answer (ADR-0037). The watch's filters are in
+    /// the query, so a baseline taken under other filters describes another set:
+    /// diffed against this one, every PR the new filters let in that the old ones
+    /// kept out would "enter" and wake. The watcher re-baselines instead.
+    ///
+    /// Absent from baselines written before the watch had filters. Those were
+    /// all taken under the unfiltered query, the only one that code ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
 }
 
 impl Baseline {
@@ -110,7 +123,15 @@ impl Baseline {
         Baseline {
             requested: obs.keys(),
             leaving: BTreeSet::new(),
+            query: Some(obs.query.clone()),
         }
+    }
+
+    /// The query this baseline was taken under. One written before ADR-0037
+    /// records none, and was taken under `legacy`, the unfiltered query: the
+    /// only one that code ran.
+    pub fn taken_under<'a>(&'a self, legacy: &'a str) -> &'a str {
+        self.query.as_deref().unwrap_or(legacy)
     }
 
     pub fn knows(&self, key: &str) -> bool {
@@ -171,7 +192,14 @@ pub fn apply(prior: &Baseline, obs: &Observation) -> (Baseline, Vec<Edge>) {
         .filter(|key| !requested.contains(*key))
         .cloned()
         .collect();
-    (Baseline { requested, leaving }, edges)
+    (
+        Baseline {
+            requested,
+            leaving,
+            query: Some(obs.query.clone()),
+        },
+        edges,
+    )
 }
 
 #[cfg(test)]
@@ -186,8 +214,10 @@ mod tests {
         }
     }
 
+    const QUERY: &str = "is:pr is:open archived:false review-requested:me";
+
     fn obs(prs: &[RequestedPr]) -> Observation {
-        Observation::new(prs.iter().cloned())
+        Observation::new(QUERY, prs.iter().cloned())
     }
 
     #[test]
@@ -234,7 +264,10 @@ mod tests {
         let (base, _) = apply(&base, &obs(&[]));
         assert_eq!(
             base,
-            Baseline::default(),
+            Baseline {
+                query: Some(QUERY.to_string()),
+                ..Baseline::default()
+            },
             "forgotten after two absent polls"
         );
         let (_, edges) = apply(&base, &obs(&[pr("o/r", 1)]));
@@ -282,13 +315,40 @@ mod tests {
         let value = serde_json::to_value(&base).unwrap();
         assert_eq!(
             value,
-            json!({ "requested": ["o/r#1"], "leaving": ["o/r#2"] })
+            json!({ "requested": ["o/r#1"], "leaving": ["o/r#2"], "query": QUERY })
         );
         assert_eq!(serde_json::from_value::<Baseline>(value).unwrap(), base);
         // Read as "nothing known", these would wake for every pending PR.
         for foreign in [json!({}), json!({ "max_review_id": 3, "ci": "failure" })] {
             assert!(serde_json::from_value::<Baseline>(foreign).is_err());
         }
+    }
+
+    /// A baseline knows the query it answers; one from before the watch had
+    /// filters answers the unfiltered query, the only one that code ran.
+    #[test]
+    fn a_baseline_reports_the_query_it_was_taken_under() {
+        const LEGACY: &str = "is:pr is:open archived:false review-requested:me";
+        const FILTERED: &str = "is:pr is:open archived:false user-review-requested:me";
+        let base = Baseline::from_observation(&Observation::new(FILTERED, []));
+        assert_eq!(base.taken_under(LEGACY), FILTERED);
+
+        let old: Baseline =
+            serde_json::from_value(json!({ "requested": ["o/r#1"], "leaving": [] })).unwrap();
+        assert_eq!(old.query, None);
+        assert_eq!(old.taken_under(LEGACY), LEGACY);
+    }
+
+    /// The first diff against a baseline with no query records the query, so a
+    /// pre-ADR-0037 baseline upgrades itself on the next persisted write.
+    #[test]
+    fn a_diff_stamps_the_baseline_with_the_observations_query() {
+        let old: Baseline =
+            serde_json::from_value(json!({ "requested": ["o/r#1"], "leaving": [] })).unwrap();
+        let (next, edges) = apply(&old, &obs(&[pr("o/r", 1)]));
+        assert!(edges.is_empty());
+        assert_eq!(next.query.as_deref(), Some(QUERY));
+        assert_ne!(next, old, "so the poll loop persists it");
     }
 
     /// The subject's link is bounded (ADR-0022); a URL past the bound is dropped,

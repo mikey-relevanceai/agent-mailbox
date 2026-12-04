@@ -5,7 +5,8 @@
   [0005](../adr/0005-baseline-via-protocol.md),
   [0022](../adr/0022-the-wake-carries-a-subject.md),
   [0028](../adr/0028-adapter-failure-wakes-nobody.md),
-  [0030](../adr/0030-review-requests-are-a-mode-of-the-github-adapter.md)
+  [0030](../adr/0030-review-requests-are-a-mode-of-the-github-adapter.md),
+  [0037](../adr/0037-review-request-filters-narrow-the-search.md)
 
 ## Goal
 
@@ -14,6 +15,7 @@ request, so an agent can start on the review without the user having to start it
 
 ```bash
 mailbox watch github-review-requests mikey-relevanceai
+mailbox watch github-review-requests mikey-relevanceai --repo RelevanceAI/arg --direct-only
 mailbox unwatch github-review-requests mikey-relevanceai
 ```
 
@@ -44,11 +46,15 @@ gh api search/issues --method GET \
 ```
 
 `review-requested:` matches a direct request and a request to a team the login is
-on. Mikey chose that over `user-review-requested:` (direct only). For him, on
+on. Mikey chose that over `user-review-requested:` (direct only) as the default.
+By 2026-12-02 the team requests dominated his queue, so the watch gained filters
+([ADR-0037](../adr/0037-review-request-filters-narrow-the-search.md), see
+[Filters](#filters) below). For him, on
 2026-10-12, both matched the same 13 PRs, and `team-review-requested:` matched 0
-PRs, open or closed, for either of his two teams (measured;
+PRs, open or closed, for the two teams checked then (measured;
 [ADR-0030](../adr/0030-review-requests-are-a-mode-of-the-github-adapter.md) has the
-numbers). So the difference has not shown up in his data. `archived:false` drops PRs nobody can review.
+numbers). By 2026-12-02 all 144 pending requests came through a team and none
+named him (measured; ADR-0037). `archived:false` drops PRs nobody can review.
 
 The notifications API was the alternative. It was measured and rejected: it had a
 thread for 1 of the 13 pending requests, and that thread's reason was `mention`.
@@ -93,11 +99,42 @@ mailbox watch github-review-requests <login>
   `review_search.rs` (the search, paging and parsing). A config with no `kind` is a PR
   watch, so a daemon still running the old resolver can spawn the new binary.
 
+### Filters
+
+[ADR-0037](../adr/0037-review-request-filters-narrow-the-search.md). Two flags
+narrow the search query itself, so a PR they exclude is never fetched:
+
+| Flag | Query | Meaning |
+|---|---|---|
+| `--repo <owner/repo>`, repeatable | one `repo:<owner/repo>` each; they OR together | only these repos count (an allow list); none = every repo |
+| `--direct-only` | `user-review-requested:<login>` replaces `review-requested:<login>` | only requests that name the login; a PR that also requests a team still counts (seen on closed PRs only) |
+
+The OR across `repo:` was measured with real searches on 2026-12-02. That a PR
+asking both ways still counts was measured on closed PRs only, because no open PR
+asked both ways then; for open PRs it is inferred. A third behaviour was measured:
+a `repo:` that names no repo adds nothing to the OR and raises no error. So a lone
+misspelt `--repo` should match nothing (inferred). ADR-0037 has the numbers.
+
+- **Types.** `GithubRepo` (`mailbox-protocol::github_review`) is `<login>/<name>`,
+  lowercased, and parsed wherever it is decoded. Its character rule keeps it inert
+  in the query, as the login's does. `ReviewRequestFilters` holds a set of repos and
+  a `RequestRoute` (`DirectOrTeam` or `Direct`).
+- **Sharing.** As for Slack ([ADR-0029](../adr/0029-watch-filters-run-in-the-adapter.md)):
+  the filters are the watch's, not part of its identity. The flags state the whole
+  set. A change is refused while another session holds interest, and a sole
+  session's change respawns the adapter. The daemon echoes what it stored, and the
+  CLI fails on a daemon that echoes nothing.
+- **Storage.** `watch.filters` holds `{"repos": [...], "route": "direct"}` (both
+  optional), or `[]` for none, which is what every row before ADR-0037 holds.
+- **Config.** The resolver adds `"filters"` to the adapter config only when there
+  are some, so an unfiltered config is unchanged.
+
 ### What wakes
 
 | Poll sees | Fires |
 |---|---|
 | First poll (no baseline) | nothing; everything pending is recorded |
+| First poll after the filters changed (the baseline's query is not this one) | nothing; re-baselined |
 | A PR not in the baseline | one `review_requested` event |
 | A PR already in the baseline | nothing |
 | A PR missing for one poll, then back | nothing |
@@ -108,8 +145,15 @@ mailbox watch github-review-requests <login>
 ### Baseline
 
 ```json
-{"requested": ["acme/web#1", "acme/api#7"], "leaving": []}
+{"requested": ["acme/web#1", "acme/api#7"], "leaving": [],
+ "query": "is:pr is:open archived:false review-requested:octocat"}
 ```
+
+`query` is the search the sets answer. A changed filter set is a different query
+and a different set. The adapter discards a baseline taken under another query and
+re-baselines silently, so widening the filters cannot wake for requests that were
+already pending. A baseline with no `query` predates ADR-0037. It was taken under
+the unfiltered query, and it is read that way.
 
 `requested` is the last poll's set. `leaving` holds PRs that were in the set one poll
 ago and missing from the last. They are still "known", so reappearing does not wake.
@@ -171,8 +215,13 @@ Enterprise host stays correct.
   parsing of every malformed shape.
 - Adapter e2e (`tests/adapter_e2e.rs`, fake `gh`): silent baseline then one wake;
   the exact query sent; re-request and restart-without-refire; `incomplete_results`
-  skipped; a 101-request queue paged as one observation.
+  skipped; a 101-request queue paged as one observation. Filters: the filtered query
+  sent, a baseline from other filters re-baselining silently, and a pre-ADR-0037
+  baseline resuming only an unfiltered watch.
 - Bridge e2e (`crates/mailbox/tests/github_pr_e2e.rs`): `watch` → real daemon →
   real adapter → one `review_requested` event in `read`, baseline in storage, watch
-  in `status`, `unwatch` stops the adapter; `@me` refused at the CLI.
+  in `status`, `unwatch` stops the adapter; `@me` refused at the CLI. Filters: the
+  echo, the query, `status`, another session refused, and a sole session's widening
+  respawning the adapter without waking for already-pending requests (against a fake
+  `gh` that answers each query with a different set).
 - Storage, control-frame and resolver unit tests for the new kind.

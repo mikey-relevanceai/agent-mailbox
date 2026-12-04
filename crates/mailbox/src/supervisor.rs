@@ -443,7 +443,7 @@ pub fn topic_for_watch(watch: &Watch) -> Option<Topic> {
         WatchTarget::GithubPr { .. } => watch.target.github_pr().map(|pr| pr.topic()),
         WatchTarget::Stub { label, .. } => stub_topic(label).ok(),
         WatchTarget::Slack { watch, .. } => Some(watch.topic()),
-        WatchTarget::GithubReviewRequests { login } => Some(login.review_requests_topic()),
+        WatchTarget::GithubReviewRequests { login, .. } => Some(login.review_requests_topic()),
         WatchTarget::SlackBot { .. } => Some(slack_bot_topic()),
     }
 }

@@ -55,6 +55,8 @@
 //!   (ADR-0036). A resolver that predates it sends none; the head is then still
 //!   tracked in the baseline, and a move is logged and not published.
 //! - `login` (required for `github-review-requests`) — whose requests to poll.
+//! - `filters` (optional, `github-review-requests` only) — `{"repos": [...],
+//!   "route": "direct"}`, both optional, narrowing the search (ADR-0037).
 //! - `interval_ms` (optional) — poll cadence; absent or `0` ⇒ [`DEFAULT_INTERVAL_MS`].
 //! - `baseline` (injected by the supervisor) — the persisted snapshot, or `null`
 //!   for "never baselined" (⇒ baseline on the first poll).
@@ -88,7 +90,8 @@ use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
 use mailbox_protocol::{
-    AdapterId, Baseline as BaselineMsg, GithubLogin, Message, Publish, Topic, encode_line,
+    AdapterId, Baseline as BaselineMsg, GithubLogin, Message, Publish, ReviewRequestFilters, Topic,
+    encode_line,
 };
 
 use gh::{Gh, GhClient, GhError};
@@ -177,8 +180,12 @@ enum Target {
         number: u64,
         push_topic: Option<String>,
     },
-    /// One login's review requests (`kind: "github-review-requests"`, design/03).
-    GithubReviewRequests { login: GithubLogin },
+    /// One login's review requests (`kind: "github-review-requests"`, design/03),
+    /// narrowed by the watch's filters (ADR-0037).
+    GithubReviewRequests {
+        login: GithubLogin,
+        filters: ReviewRequestFilters,
+    },
 }
 
 /// The config's `kind`, spelt as the bridge's `WatchKind::as_str` spells it.
@@ -209,6 +216,10 @@ struct PrFields {
 #[derive(Deserialize)]
 struct ReviewRequestsFields {
     login: GithubLogin,
+    /// Absent from a daemon that predates filters: no filters, which is what
+    /// that daemon's watches have.
+    #[serde(default)]
+    filters: ReviewRequestFilters,
 }
 
 /// A github-pr adapter failure. Business errors are values in a `Result`, never
@@ -288,14 +299,16 @@ async fn run() -> Result<(), AdapterError> {
                 .instrument(span)
                 .await
         }
-        Target::GithubReviewRequests { login } => {
+        Target::GithubReviewRequests { login, filters } => {
             let span = info_span!(
                 "github_watch",
                 kind = "github-review-requests",
                 login = %login,
+                filters = %filters,
                 topic = topic.as_str()
             );
-            let watcher = ReviewRequestsWatcher::new(review_search::Client::new(gh, login));
+            let watcher =
+                ReviewRequestsWatcher::new(review_search::Client::new(gh, &login, &filters));
             poll_loop(&watcher, topic, interval, config.baseline, config.max_polls)
                 .instrument(span)
                 .await
@@ -325,7 +338,9 @@ async fn poll_loop<W: Watcher>(
 
     // The injected baseline: Some(..) means "resume, diff against it"; None means
     // "first poll baselines and publishes nothing".
-    let mut baseline: Option<W::Baseline> = parse_injected_baseline(injected_baseline);
+    let injected: Option<W::Baseline> = parse_injected_baseline(injected_baseline);
+    let had_baseline = injected.is_some();
+    let mut baseline = injected.filter(|baseline| watcher.resumes_from(baseline));
 
     // First tick fires immediately (fast, deterministic first poll for tests);
     // subsequent ticks honour `interval`. Skip missed ticks rather than bursting.
@@ -335,6 +350,7 @@ async fn poll_loop<W: Watcher>(
     info!(
         interval_ms = interval.as_millis() as u64,
         resuming = baseline.is_some(),
+        discarded_baseline = had_baseline && baseline.is_none(),
         max_polls,
         "github adapter started"
     );
@@ -615,9 +631,9 @@ fn read_config(reader: impl BufRead) -> Result<Config, AdapterError> {
             }
         }
         ConfigKind::GithubReviewRequests => {
-            let ReviewRequestsFields { login } =
+            let ReviewRequestsFields { login, filters } =
                 ReviewRequestsFields::deserialize(&value).map_err(AdapterError::ParseConfig)?;
-            Target::GithubReviewRequests { login }
+            Target::GithubReviewRequests { login, filters }
         }
     };
     let Common {
@@ -754,9 +770,33 @@ mod tests {
         assert_eq!(
             config.target,
             Target::GithubReviewRequests {
-                login: GithubLogin::parse("octocat").unwrap()
+                login: GithubLogin::parse("octocat").unwrap(),
+                filters: ReviewRequestFilters::default(),
+            },
+            "a config with no filters, as a daemon before ADR-0037 sends, has none"
+        );
+    }
+
+    #[test]
+    fn read_config_parses_review_request_filters_and_refuses_bad_ones() {
+        let input = br#"{"kind":"github-review-requests","topic":"t","login":"octocat","filters":{"repos":["RelevanceAI/arg"],"route":"direct"}}"#;
+        let config = read_config(&input[..]).unwrap();
+        assert_eq!(
+            config.target,
+            Target::GithubReviewRequests {
+                login: GithubLogin::parse("octocat").unwrap(),
+                filters: ReviewRequestFilters::new(
+                    [mailbox_protocol::GithubRepo::parse("relevanceai/arg").unwrap()],
+                    mailbox_protocol::RequestRoute::Direct,
+                ),
             }
         );
+        // A repo is spliced into the query too, so the adapter re-parses it.
+        let bad = br#"{"kind":"github-review-requests","topic":"t","login":"octocat","filters":{"repos":["o/a is:closed"]}}"#;
+        assert!(matches!(
+            read_config(&bad[..]),
+            Err(AdapterError::ParseConfig(_))
+        ));
     }
 
     /// The login is spliced into a search query, so the adapter re-parses it

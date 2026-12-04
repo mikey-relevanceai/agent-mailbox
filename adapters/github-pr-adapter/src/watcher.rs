@@ -25,6 +25,10 @@ pub trait Watcher {
     type Edge;
 
     fn observe(&self) -> impl Future<Output = Result<Self::Observation, GhError>>;
+    /// Whether an injected baseline describes what this watcher observes, so
+    /// diffing against it fires only real changes. One that does not is
+    /// discarded and the first poll re-baselines, firing nothing.
+    fn resumes_from(&self, baseline: &Self::Baseline) -> bool;
     /// The first poll's baseline. Nothing fires on it.
     fn first_baseline(&self, obs: &Self::Observation) -> Self::Baseline;
     fn apply(
@@ -78,6 +82,12 @@ impl Watcher for PrWatcher {
 
     fn observe(&self) -> impl Future<Output = Result<Self::Observation, GhError>> {
         self.client.observe()
+    }
+
+    /// A PR watch has no filters, so its baseline always describes the PR it
+    /// watches.
+    fn resumes_from(&self, _baseline: &Self::Baseline) -> bool {
+        true
     }
 
     fn first_baseline(&self, obs: &Self::Observation) -> Self::Baseline {
@@ -142,6 +152,22 @@ impl Watcher for ReviewRequestsWatcher {
 
     fn observe(&self) -> impl Future<Output = Result<Self::Observation, GhError>> {
         self.client.observe()
+    }
+
+    /// A baseline taken under other filters describes another set (ADR-0037).
+    /// Diffing against it would wake for every PR the new filters let in that
+    /// the old ones kept out, all of them already pending.
+    fn resumes_from(&self, baseline: &Self::Baseline) -> bool {
+        let taken_under = baseline.taken_under(self.client.legacy_query());
+        let answers = taken_under == self.client.query();
+        if !answers {
+            info!(
+                baseline_query = taken_under,
+                query = self.client.query(),
+                "the persisted baseline was taken under other filters; re-baselining silently"
+            );
+        }
+        answers
     }
 
     fn first_baseline(&self, obs: &Self::Observation) -> Self::Baseline {

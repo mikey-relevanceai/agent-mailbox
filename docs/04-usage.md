@@ -575,7 +575,7 @@ Add global `--json` for machine-readable stdout.
 | `mailbox unwatch slack-channel <channel>` / `unwatch slack-thread <channel>/<ts>` | Stop watching. |
 | `mailbox watch slack-bot [--skip <filter>]…` | Watch the Slack bot: wakes within seconds when someone @mentions it (anywhere it has been invited, thread replies included) or DMs it. Needs a second, app-level token. See [The Slack bot](#the-slack-bot-mentions-and-dms). |
 | `mailbox unwatch slack-bot` | Stop watching. |
-| `mailbox watch github-review-requests <login> [--interval <secs>]` | Watch a GitHub user's review requests: each open PR that **newly** asks them for a review wakes you, whether the request named them or a team they are on. See [Review requests](#review-requests). |
+| `mailbox watch github-review-requests <login> [--repo <owner/repo>]… [--direct-only] [--interval <secs>]` | Watch a GitHub user's review requests: each open PR that **newly** asks them for a review wakes you, whether the request named them or a team they are on. `--repo` (repeatable) keeps only those repos; `--direct-only` keeps only requests that name them. See [Review requests](#review-requests). |
 | `mailbox unwatch github-review-requests <login>` | Stop watching. |
 | `mailbox watch stub <label> [--interval-ms <n>] [--count <n>]` | Watch the reference stub publisher (synthetic edges; for the demo/tests). |
 | `mailbox unwatch stub <label>` | Drop interest in the stub watch. |
@@ -718,6 +718,22 @@ new to set up.
   a reviewer from the pending set when they review, so the re-request is a new
   entry. That has not yet been seen end to end. It will not wake you if it comes
   within one poll interval of the review.
+- **Filters.** `--repo <owner/repo>` (repeatable) wakes only for those repos.
+  `--direct-only` wakes only when the PR asks for you by name, not just through a
+  team you are on. A PR that asks both ways still wakes you (seen on closed PRs; not
+  yet on an open one). Both go into the search
+  itself, so a filtered-out PR costs nothing:
+
+  ```bash
+  mailbox watch github-review-requests mikey-relevanceai --repo RelevanceAI/arg --direct-only
+  ```
+
+  GitHub ignores a repo that does not exist without an error, so a misspelt `--repo`
+  should silently match nothing. The flags state the whole set: watching again without them clears them.
+  If another session also watches that login with other filters, you are refused
+  and told the filters in force. Changing the filters never wakes you for requests
+  that were already pending. A request that lands while the poller restarts can
+  be missed; the gap should be at most one interval (inferred, not measured).
 - **A pointer.** The wake says `review requested: owner/repo#123` and links the PR.
   Read the PR yourself.
 - **Budget.** Each poll is one GitHub search request (per 100 pending requests).
