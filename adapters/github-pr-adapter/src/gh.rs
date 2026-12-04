@@ -12,7 +12,7 @@
 //!
 //! # Calls per poll
 //!
-//! - `gh pr view` for mergeability + the whole-PR CI rollup.
+//! - `gh pr view` for mergeability, the whole-PR CI rollup and the head commit.
 //! - `gh api …/pulls/N/reviews`, `…/issues/N/comments`, `…/pulls/N/comments` for
 //!   the three review-ish signals. These REST endpoints return **integer ids**, so
 //!   the diff can use a monotonic highest-id cursor (review item B) instead of a
@@ -51,7 +51,9 @@ use std::sync::Mutex;
 use serde_json::Value;
 use tracing::debug;
 
-use crate::snapshot::{CiRollup, FailedCheck, MergeableObserved, Observation, PrStateObserved};
+use crate::snapshot::{
+    CiRollup, CommitSha, FailedCheck, MergeableObserved, Observation, PrStateObserved,
+};
 
 /// Env var overriding the `gh` binary (card-10 decision 2: injectable for tests).
 pub const ENV_GH_BIN: &str = "MAILBOX_GH_BIN";
@@ -352,8 +354,9 @@ impl GhClient {
                 "--json".to_string(),
                 // `url` rides along on a call we already make: it costs nothing and
                 // it is the only correct way to link to a PR on a host that may not
-                // be github.com.
-                "state,mergeable,statusCheckRollup,url".to_string(),
+                // be github.com. So does `headRefOid`, which is how a push is seen
+                // without a request of its own (ADR-0036).
+                "state,mergeable,statusCheckRollup,url,headRefOid".to_string(),
             ])
             .await?;
         let pr = parse_pr_view(&view)?;
@@ -370,6 +373,7 @@ impl GhClient {
             max_comment_id,
             ci: pr.ci,
             failed_checks: pr.failed_checks,
+            head: pr.head,
             pr_url: pr.url,
         })
     }
@@ -503,14 +507,15 @@ struct PrView {
     mergeable: MergeableObserved,
     ci: CiRollup,
     failed_checks: Vec<FailedCheck>,
+    head: CommitSha,
     /// GitHub's own URL for this PR, when it reported one.
     url: Option<String>,
 }
 
 /// Parse the `gh pr view` payload into lifecycle state, mergeability, the CI
-/// rollup, and the failed-check names. Fail-CLOSED (review item A): a missing/null
-/// `state`, `mergeable`, or `statusCheckRollup` is a [`GhError::Parse`], not a
-/// silent default.
+/// rollup, the failed-check names and the head commit. Fail-CLOSED (review item
+/// A): a missing/null `state`, `mergeable`, `statusCheckRollup` or `headRefOid`
+/// is a [`GhError::Parse`], not a silent default.
 fn parse_pr_view(view: &str) -> Result<PrView, GhError> {
     let view: Value = serde_json::from_str(view)
         .map_err(|err| GhError::Parse(format!("pr view was not JSON: {err}")))?;
@@ -540,6 +545,16 @@ fn parse_pr_view(view: &str) -> Result<PrView, GhError> {
     })?;
     let (ci, failed_checks) = reduce_ci(checks);
 
+    let head = match required(&view, "headRefOid")? {
+        Value::String(s) => CommitSha::parse(s)
+            .map_err(|err| GhError::Parse(format!("pr view `headRefOid`: {err}")))?,
+        other => {
+            return Err(GhError::Parse(format!(
+                "pr view `headRefOid` was not a string: {other}"
+            )));
+        }
+    };
+
     // NOT `required`: the URL only makes an event more legible, so a response
     // without one is a subject with no link — never a skipped poll, and never a
     // suppressed edge (review item A is about signals that DRIVE edges).
@@ -554,6 +569,7 @@ fn parse_pr_view(view: &str) -> Result<PrView, GhError> {
         mergeable,
         ci,
         failed_checks,
+        head,
         url,
     })
 }
@@ -852,6 +868,7 @@ mod tests {
     #[test]
     fn parses_a_clean_mergeable_pr() {
         let view = r#"{
+            "headRefOid": "c434be7caa0000000000000000000000000000aa",
             "state": "OPEN",
             "mergeable": "MERGEABLE",
             "url": "https://github.com/acme/web/pull/42",
@@ -875,6 +892,7 @@ mod tests {
     #[test]
     fn parses_conflicting_with_failing_and_pending_checks() {
         let view = r#"{
+            "headRefOid": "c434be7caa0000000000000000000000000000aa",
             "state": "OPEN",
             "mergeable": "CONFLICTING",
             "statusCheckRollup": [
@@ -902,6 +920,7 @@ mod tests {
     #[test]
     fn a_failing_check_takes_its_url_from_either_shape_or_none() {
         let view = r#"{
+            "headRefOid": "c434be7caa0000000000000000000000000000aa",
             "state": "OPEN",
             "mergeable": "MERGEABLE",
             "statusCheckRollup": [
@@ -931,12 +950,12 @@ mod tests {
     #[test]
     fn a_missing_url_is_not_a_parse_error() {
         let pr =
-            parse_pr_view(r#"{"state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}"#)
+            parse_pr_view(r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}"#)
                 .unwrap();
         assert_eq!(pr.url, None);
 
         let pr = parse_pr_view(
-            r#"{"state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[],"url":""}"#,
+            r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[],"url":""}"#,
         )
         .unwrap();
         assert_eq!(pr.url, None, "a blank url is no url");
@@ -944,7 +963,7 @@ mod tests {
 
     #[test]
     fn empty_rollup_is_ci_none() {
-        let view = r#"{"state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}"#;
+        let view = r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}"#;
         assert_eq!(parse_pr_view(view).unwrap().ci, CiRollup::None);
     }
 
@@ -954,6 +973,7 @@ mod tests {
     #[test]
     fn parses_a_merged_pr_even_with_unknown_mergeable() {
         let view = r#"{
+            "headRefOid": "c434be7caa0000000000000000000000000000aa",
             "state": "MERGED",
             "mergeable": "UNKNOWN",
             "statusCheckRollup": []
@@ -961,6 +981,29 @@ mod tests {
         let pr = parse_pr_view(view).unwrap();
         assert_eq!(pr.state, PrStateObserved::Merged);
         assert_eq!(pr.mergeable, MergeableObserved::Unknown);
+    }
+
+    /// The head drives an edge, so like `state` it is required (review item A):
+    /// missing, null or not a full SHA skips the poll rather than reading as a
+    /// push to nowhere.
+    #[test]
+    fn a_missing_or_malformed_head_is_a_parse_error() {
+        let pr = parse_pr_view(
+            r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(pr.head.as_str(), "c434be7caa0000000000000000000000000000aa");
+        for view in [
+            r#"{"state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}"#,
+            r#"{"headRefOid":null,"state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}"#,
+            r#"{"headRefOid":"c434be7","state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}"#,
+            r#"{"headRefOid":7,"state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}"#,
+        ] {
+            assert!(
+                matches!(parse_pr_view(view), Err(GhError::Parse(_))),
+                "{view}"
+            );
+        }
     }
 
     #[test]

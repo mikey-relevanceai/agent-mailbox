@@ -75,6 +75,7 @@ use mailbox::storage::{
 };
 use mailbox::supervisor::{RestartPolicy, Supervisor, reconcile_startup};
 use mailbox::wake::Waker;
+use mailbox::watch::PushWakes;
 
 use crate::control::{
     AgentSummary, GithubPrTarget, HistoryEvent, Request, Response, StatusReport, TopicStatus,
@@ -660,7 +661,19 @@ async fn dispatch(ctx: &Ctx, request: Request) -> Response {
             session,
             target,
             interval_secs,
-        } => watch(bus, storage, supervisor, session, target, interval_secs).await,
+            pushes,
+        } => {
+            watch(
+                bus,
+                storage,
+                supervisor,
+                session,
+                target,
+                interval_secs,
+                pushes,
+            )
+            .await
+        }
         Request::Unwatch { session, target } => {
             unwatch(bus, storage, supervisor, session, target).await
         }
@@ -909,6 +922,7 @@ async fn watch(
     session: SessionId,
     target: GithubPrTarget,
     interval_secs: u64,
+    pushes: PushWakes,
 ) -> Response {
     let pr = match github_pr(&target) {
         Ok(pr) => pr,
@@ -920,6 +934,7 @@ async fn watch(
         supervisor,
         &pr,
         Duration::from_secs(interval_secs),
+        pushes,
         session,
     )
     .await
@@ -929,6 +944,7 @@ async fn watch(
             interest: recorded.interest,
             subscribe: recorded.subscribe.into(),
             skip: recorded.skip,
+            push_topic: recorded.push_topic,
         },
         Err(err) => Response::error(err.to_string()),
     }
@@ -983,6 +999,7 @@ async fn watch_stub(
             interest: recorded.interest,
             subscribe: recorded.subscribe.into(),
             skip: recorded.skip,
+            push_topic: recorded.push_topic,
         },
         Err(err) => Response::error(err.to_string()),
     }
@@ -1031,6 +1048,7 @@ async fn watch_slack(
             interest: recorded.interest,
             subscribe: recorded.subscribe.into(),
             skip: recorded.skip,
+            push_topic: recorded.push_topic,
         },
         Err(err) => Response::error(err.to_string()),
     }
@@ -1067,6 +1085,7 @@ async fn watch_slack_bot(
             interest: recorded.interest,
             subscribe: recorded.subscribe.into(),
             skip: recorded.skip,
+            push_topic: recorded.push_topic,
         },
         Err(err) => Response::error(err.to_string()),
     }
@@ -1112,6 +1131,7 @@ async fn watch_review_requests(
             interest: recorded.interest,
             subscribe: recorded.subscribe.into(),
             skip: recorded.skip,
+            push_topic: recorded.push_topic,
         },
         Err(err) => Response::error(err.to_string()),
     }

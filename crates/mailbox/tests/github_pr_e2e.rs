@@ -76,12 +76,12 @@ fn write_fake_gh(dir: &Path) -> PathBuf {
     }
     std::fs::write(
         dir.join("pr.0"),
-        r#"{"state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}"#,
+        r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}"#,
     )
     .unwrap();
     std::fs::write(
         dir.join("pr.1"),
-        r#"{"state":"OPEN","mergeable":"CONFLICTING","statusCheckRollup":[]}"#,
+        r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"OPEN","mergeable":"CONFLICTING","statusCheckRollup":[]}"#,
     )
     .unwrap();
     // Review requests: acme/web#1 is pending before the watch starts; from the
@@ -413,6 +413,74 @@ fn no_refire_across_a_real_adapter_restart() {
         conflicts, 1,
         "a real restart re-injects the persisted baseline and must not re-fire the conflict"
     );
+}
+
+// ==== ADR-0036: push wakes are per session =====================================
+
+/// One PR, two sessions: the author watches it plainly, the reviewer with
+/// `--push`. The head moves on the third poll. The bridge binds the adapter to
+/// the PR's push topic as well as its own, so the push is stored, and only the
+/// reviewer is subscribed to it. Both still hear the conflict.
+#[test]
+fn a_push_reaches_only_the_session_that_watched_with_push() {
+    let daemon = Daemon::start();
+    std::fs::write(
+        daemon._gh_dir.path().join("pr.2"),
+        r#"{"headRefOid":"080560882b0000000000000000000000000000bb","state":"OPEN","mergeable":"CONFLICTING","statusCheckRollup":[]}"#,
+    )
+    .unwrap();
+    let watch = [
+        "watch",
+        "github-pr",
+        "octocat/hello-world#42",
+        "--interval",
+        "1",
+    ];
+    assert_ok(&daemon.run_as("author", &watch), "watch without --push");
+    let with_push = [&watch[..], &["--json", "--push"]].concat();
+    let out = daemon.run_as("reviewer", &with_push);
+    assert_ok(&out, "watch --push");
+    assert_eq!(
+        parse_json(&String::from_utf8_lossy(&out.stdout))["push_topic"],
+        "github.pr-push.octocat/hello-world#42"
+    );
+
+    let heads = |events: &[serde_json::Value]| -> Vec<serde_json::Value> {
+        events
+            .iter()
+            .filter(|e| e["body"]["edge"] == "head_changed")
+            .cloned()
+            .collect()
+    };
+    let mut reviewer = Vec::new();
+    poll_until(
+        "the reviewer heard the push",
+        Duration::from_secs(20),
+        || {
+            reviewer.extend(read_events(&daemon, "reviewer"));
+            (!heads(&reviewer).is_empty()).then_some(())
+        },
+    );
+    let mut author = read_events(&daemon, "author");
+    // A few more polls, to see that the push is published once and never
+    // reaches the author.
+    std::thread::sleep(Duration::from_secs(3));
+    reviewer.extend(read_events(&daemon, "reviewer"));
+    author.extend(read_events(&daemon, "author"));
+
+    let pushes = heads(&reviewer);
+    assert_eq!(pushes.len(), 1, "one push, one event: {pushes:?}");
+    assert_eq!(pushes[0]["topic"], "github.pr-push.octocat/hello-world#42");
+    assert_eq!(
+        pushes[0]["body"]["head"],
+        "080560882b0000000000000000000000000000bb"
+    );
+    assert!(
+        heads(&author).is_empty(),
+        "the author asked for no pushes: {author:?}"
+    );
+    assert_eq!(count_conflicts(&author), 1);
+    assert_eq!(count_conflicts(&reviewer), 1);
 }
 
 // ==== github-review-requests through the bridge (design/03) =====================

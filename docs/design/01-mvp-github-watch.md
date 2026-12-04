@@ -27,7 +27,10 @@
 > count — each list is fetched with `If-None-Match`, so an unchanged one is a 304
 > that costs no REST quota, [ADR-0035](../adr/0035-github-list-polls-are-conditional.md)),
 > and whole-PR **CI rollup** transitions **into failure** (event body lists
-> the newly-failed checks with the URL each reports at). Every edge also publishes a
+> the newly-failed checks with the URL each reports at), and the PR's **head
+> commit moving** (`head_changed`, read from `headRefOid` on the same `gh pr view`
+> call; published on a separate push topic that only a session watching with
+> `--push` is subscribed to, [ADR-0036](../adr/0036-pushes-wake-only-sessions-that-ask.md)). Every edge also publishes a
 > one-line `subject` linking to the thing that changed
 > ([ADR-0022](../adr/0022-the-wake-carries-a-subject.md)). The baseline
 > **persists through the bridge via the protocol** (never adapter-side SQLite —
@@ -55,6 +58,8 @@ Parity with `agent-ipc-github`, plus CI:
 - Watch new reviews / review threads / PR comments
 - Watch **CI / check-run status** transitions (e.g. pending → failure, or newly
   failing checks) so agents can react without a separate poll skill
+- Watch the **head commit moving** (new commits or a force-push), opt-in per
+  session with `--push` ([ADR-0036](../adr/0036-pushes-wake-only-sessions-that-ask.md))
 - Persist watcher baseline so restarts don’t re-fire
 - Default poll interval ~60s
 
@@ -172,7 +177,7 @@ stateDiagram-v2
 |---|---|
 | `watch` | id, kind=`github-pr`, repo, pr, interval, desired/stopped, child pid |
 | `watch_interest` | `(watch_id, session_id)` — who still cares; drives refcount |
-| `adapter_baseline` | last mergeable + review/thread/comment + CI check aggregates |
+| `adapter_baseline` | last mergeable + review/thread/comment + CI check aggregates + head SHA |
 | `event` | durable topic log |
 | `subscription` | session ↔ topics (may align with `watch_interest`) |
 | `delivery_cursor` | per subscriber; advanced by harness/bridge on surface |

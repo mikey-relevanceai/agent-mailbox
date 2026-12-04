@@ -218,18 +218,18 @@ fn config(max_polls: u64, baseline: Value) -> Value {
 // pr-view fixtures (state + mergeable + statusCheckRollup — reviews/comments come
 // from the REST endpoints now). All OPEN unless a test drives a merge.
 fn pr_mergeable_ci_success() -> &'static str {
-    r#"{"state":"OPEN","mergeable":"MERGEABLE","url":"https://github.com/acme/web/pull/42","statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]}"#
+    r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"OPEN","mergeable":"MERGEABLE","url":"https://github.com/acme/web/pull/42","statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]}"#
 }
 fn pr_conflicting_ci_success() -> &'static str {
-    r#"{"state":"OPEN","mergeable":"CONFLICTING","url":"https://github.com/acme/web/pull/42","statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]}"#
+    r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"OPEN","mergeable":"CONFLICTING","url":"https://github.com/acme/web/pull/42","statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]}"#
 }
 /// The failing check reports where it ran, which is what a CI subject links to.
 fn pr_conflicting_ci_failure() -> &'static str {
-    r#"{"state":"OPEN","mergeable":"CONFLICTING","url":"https://github.com/acme/web/pull/42","statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.com/acme/web/actions/runs/9/job/2"}]}"#
+    r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"OPEN","mergeable":"CONFLICTING","url":"https://github.com/acme/web/pull/42","statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.com/acme/web/actions/runs/9/job/2"}]}"#
 }
 /// A merged PR as `gh` reports it: `state` MERGED, `mergeable` gone UNKNOWN.
 fn pr_merged() -> &'static str {
-    r#"{"state":"MERGED","mergeable":"UNKNOWN","url":"https://github.com/acme/web/pull/42","statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]}"#
+    r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"MERGED","mergeable":"UNKNOWN","url":"https://github.com/acme/web/pull/42","statusCheckRollup":[{"__typename":"CheckRun","name":"build","status":"COMPLETED","conclusion":"SUCCESS"}]}"#
 }
 
 // ==== ac-10-1: baseline first, then conflict / review / CI each fire once =======
@@ -405,8 +405,8 @@ fn merge_fires_once_and_does_not_refire_on_restart() {
 #[test]
 fn ac10_3_unknown_flapping_produces_zero_events() {
     let fake = FakeGh::new();
-    let unknown = r#"{"state":"OPEN","mergeable":"UNKNOWN","statusCheckRollup":[]}"#;
-    let mergeable = r#"{"state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}"#;
+    let unknown = r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"OPEN","mergeable":"UNKNOWN","statusCheckRollup":[]}"#;
+    let mergeable = r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"OPEN","mergeable":"MERGEABLE","statusCheckRollup":[]}"#;
     fake.pr(0, mergeable);
     fake.pr(1, unknown);
     fake.pr(2, unknown);
@@ -488,7 +488,7 @@ fn partial_gh_response_is_transient_and_preserves_baseline() {
     let fake = FakeGh::new();
     // poll0: a structurally-valid-but-INCOMPLETE pr view (missing statusCheckRollup)
     // → strict parse rejects it → transient skip. poll1: a real conflicting state.
-    fake.pr(0, r#"{"state":"OPEN","mergeable":"MERGEABLE"}"#);
+    fake.pr(0, r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"OPEN","mergeable":"MERGEABLE"}"#);
     fake.pr(1, pr_conflicting_ci_success());
     // A new review is present from the start (id 9), so the successful poll's diff
     // runs against the INJECTED cursor (5), not a reset-to-zero one.
@@ -522,7 +522,7 @@ fn partial_gh_response_is_transient_and_preserves_baseline() {
 fn persistent_partial_gh_response_eventually_exits_non_zero() {
     let fake = FakeGh::new();
     // Every pr poll is incomplete (clamped) → persistent transient failures.
-    fake.pr(0, r#"{"state":"OPEN","mergeable":"MERGEABLE"}"#);
+    fake.pr(0, r#"{"headRefOid":"c434be7caa0000000000000000000000000000aa","state":"OPEN","mergeable":"MERGEABLE"}"#);
 
     let result = run_adapter(
         &fake,
@@ -877,4 +877,94 @@ fn each_list_keeps_its_own_tag() {
     assert_eq!(fake.billing("thread_comments"), vec![200, 304, 304]);
     assert_eq!(result.edge_count("new_comments"), 1);
     assert_eq!(result.edge_count("new_reviews"), 0);
+}
+
+// ==== ADR-0036: a push publishes on the push topic, once =========================
+
+const HEAD_A: &str = "c434be7caa0000000000000000000000000000aa";
+const HEAD_B: &str = "080560882b0000000000000000000000000000bb";
+
+/// `pr_mergeable_ci_success` with the head at `head` and CI reset to pending, as
+/// a push leaves it.
+fn pr_pushed_to(head: &str) -> String {
+    pr_mergeable_ci_success()
+        .replace(HEAD_A, head)
+        .replace(r#""conclusion":"SUCCESS""#, r#""conclusion":"""#)
+        .replace(r#""status":"COMPLETED""#, r#""status":"IN_PROGRESS""#)
+}
+
+fn config_with_push_topic(max_polls: u64, baseline: Value) -> Value {
+    let mut config = config(max_polls, baseline);
+    config["push_topic"] = json!("github.pr-push.octocat/hello-world#42");
+    config
+}
+
+#[test]
+fn a_push_publishes_one_head_changed_on_the_push_topic_and_nothing_else() {
+    let fake = FakeGh::new();
+    fake.pr(0, pr_mergeable_ci_success());
+    fake.pr(1, &pr_pushed_to(HEAD_B));
+
+    let result = run_adapter(&fake, config_with_push_topic(3, Value::Null), &[]);
+    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+
+    let publishes: Vec<Value> = result
+        .messages()
+        .into_iter()
+        .filter(|m| m["type"] == "publish")
+        .collect();
+    assert_eq!(
+        publishes.len(),
+        1,
+        "only the push fires; CI going pending is not an edge: {publishes:?}"
+    );
+    let push = &publishes[0];
+    assert_eq!(push["topic"], "github.pr-push.octocat/hello-world#42");
+    assert_eq!(push["body"]["edge"], "head_changed");
+    assert_eq!(push["body"]["previous_head"], HEAD_A);
+    assert_eq!(push["body"]["head"], HEAD_B);
+    assert_eq!(push["subject"]["text"], "pushed: c434be7 → 0805608");
+    assert_eq!(
+        push["subject"]["link"],
+        format!("https://github.com/acme/web/compare/{HEAD_A}..{HEAD_B}")
+    );
+    assert_eq!(result.last_baseline().unwrap()["head"], HEAD_B);
+}
+
+/// A baseline persisted before heads were tracked, injected the way the
+/// supervisor injects it after an upgrade: the first poll records the head and
+/// publishes nothing.
+#[test]
+fn an_injected_baseline_without_a_head_records_it_without_firing() {
+    let fake = FakeGh::new();
+    fake.pr(0, &pr_pushed_to(HEAD_B));
+    let legacy = json!({
+        "merged": false,
+        "mergeable": "mergeable",
+        "max_review_id": 0,
+        "max_review_thread_id": 0,
+        "max_comment_id": 0,
+        "ci": "pending",
+        "failed_checks": []
+    });
+
+    let result = run_adapter(&fake, config_with_push_topic(2, legacy), &[]);
+    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+    assert_eq!(result.publish_count(), 0, "{}", result.stdout);
+    assert_eq!(result.last_baseline().unwrap()["head"], HEAD_B);
+}
+
+/// A config from a bridge that predates push topics names none. The head is
+/// still tracked, so the move is not lost to the baseline, but nothing is
+/// published: the bridge would reject a publish to a topic it did not bind.
+#[test]
+fn without_a_push_topic_a_push_is_tracked_but_not_published() {
+    let fake = FakeGh::new();
+    fake.pr(0, pr_mergeable_ci_success());
+    fake.pr(1, &pr_pushed_to(HEAD_B));
+
+    let result = run_adapter(&fake, config(3, Value::Null), &[]);
+    assert_eq!(result.code, Some(0), "stderr: {}", result.stderr);
+    assert_eq!(result.publish_count(), 0, "{}", result.stdout);
+    assert_eq!(result.last_baseline().unwrap()["head"], HEAD_B);
 }

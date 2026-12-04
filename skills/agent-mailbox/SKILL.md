@@ -2,7 +2,8 @@
 name: agent-mailbox
 description: >-
   Wake this idle Claude Code agent when the world changes — a watched GitHub PR
-  is merged, gains a merge conflict, a review, or a CI failure; someone newly
+  is merged, gains a merge conflict, a review, or a CI failure (or, with
+  `--push`, a push); someone newly
   asks a watched GitHub user to review a PR; a watched Slack channel or thread
   gets a new message; someone @mentions or DMs the Slack bot — or message a PEER AGENT
   directly and wake it in its own session (`mailbox agents` to find it, `mailbox
@@ -72,6 +73,19 @@ starts the shared edge-triggered poller. It baselines on its first poll and then
 publishes only **transitions**: the PR being merged, a merge conflict, a new
 review / review-thread / PR comment, or CI rollup going red. Then **go idle or do
 other work** — do not poll.
+
+A push to the PR does **not** wake you by default: if you are the author, you made
+it. If you need to know when the author pushes (you are reviewing, and files you
+cleared may have changed), add `--push`:
+
+```bash
+mailbox watch github-pr OWNER/REPO#NUMBER --push
+```
+
+Each poll in which the head moved (new commits or a force-push) wakes you once with
+`pushed: <old> → <new>`, linking to the compare view between the two heads; the
+event body has both full SHAs as `previous_head` and `head`. It affects only your
+session. Watching again without `--push` turns it off.
 
 #### If the poller breaks, you are not told — and do not need to be
 
@@ -425,7 +439,7 @@ Session identity is automatic; none of these take a session argument.
 |---|---|
 | list peer agents | `mailbox agents` |
 | message a peer | `mailbox send PEER_ID --text "..."` |
-| watch a PR | `mailbox watch github-pr OWNER/REPO#N` |
+| watch a PR | `mailbox watch github-pr OWNER/REPO#N` (add `--push` to be woken by the author's pushes) |
 | watch for review requests | `mailbox watch github-review-requests GITHUB_LOGIN` (not `@me`) |
 | watch a Slack channel / thread | `mailbox watch slack-channel CHANNEL_ID` / `mailbox watch slack-thread CHANNEL_ID/THREAD_TS` (or a Slack link); add `--skip user=USER_ID,app=APP_ID` to not be woken by those posts |
 | watch for @mentions of / DMs to the Slack bot | `mailbox watch slack-bot` |
