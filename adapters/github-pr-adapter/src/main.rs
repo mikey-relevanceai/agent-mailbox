@@ -16,7 +16,8 @@
 //! On the FIRST poll the adapter *baselines* — records the current state and
 //! publishes nothing. Thereafter it publishes only on *transitions* (see
 //! [`snapshot::apply`]): mergeable → CONFLICTING (ignoring transient UNKNOWN),
-//! new reviews / review threads / PR comments, and CI rollup transitions — or, in
+//! new reviews / review threads / PR comments, CI rollup transitions, and the
+//! head commit moving (published on the separate `push_topic`, ADR-0036) — or, in
 //! review-request mode, a PR entering the requested set
 //! ([`review_requests::apply`]).
 //!
@@ -34,6 +35,7 @@
 //! {
 //!   "kind": "github-pr",
 //!   "topic": "github.pr.octocat/hello-world#42",
+//!   "push_topic": "github.pr-push.octocat/hello-world#42",
 //!   "owner": "octocat", "repo": "hello-world", "number": 42,
 //!   "interval_ms": 60000,
 //!   "baseline": null,
@@ -49,6 +51,9 @@
 //!   config still works) or `github-review-requests`.
 //! - `topic` (required) — where to publish.
 //! - `owner`/`repo`/`number` (required for `github-pr`) — the PR to poll.
+//! - `push_topic` (optional, `github-pr` only) — where head moves are published
+//!   (ADR-0036). A resolver that predates it sends none; the head is then still
+//!   tracked in the baseline, and a move is logged and not published.
 //! - `login` (required for `github-review-requests`) — whose requests to poll.
 //! - `filters` (optional, `github-review-requests` only) — `{"repos": [...],
 //!   "route": "direct"}`, both optional, narrowing the search (ADR-0037).
@@ -173,6 +178,7 @@ enum Target {
         owner: String,
         repo: String,
         number: u64,
+        push_topic: Option<String>,
     },
     /// One login's review requests (`kind: "github-review-requests"`, design/03),
     /// narrowed by the watch's filters (ADR-0037).
@@ -203,6 +209,8 @@ struct PrFields {
     owner: String,
     repo: String,
     number: u64,
+    #[serde(default)]
+    push_topic: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -275,14 +283,17 @@ async fn run() -> Result<(), AdapterError> {
             owner,
             repo,
             number,
+            push_topic,
         } => {
-            let watcher = PrWatcher::new(GhClient::new(gh, owner, repo, number));
+            let push_topic = push_topic.map(parse_topic).transpose()?;
+            let watcher = PrWatcher::new(GhClient::new(gh, owner, repo, number), push_topic);
             let span = info_span!(
                 "github_watch",
                 kind = "github-pr",
                 repo = %watcher.repo(),
                 pr = watcher.number(),
-                topic = topic.as_str()
+                topic = topic.as_str(),
+                push_topic = watcher.push_topic().map(Topic::as_str)
             );
             poll_loop(&watcher, topic, interval, config.baseline, config.max_polls)
                 .instrument(span)
@@ -409,7 +420,22 @@ async fn poll_loop<W: Watcher>(
             Some(prior) => {
                 let (next, edges) = watcher.apply(prior, &observation);
                 for edge in &edges {
-                    publish_edge(&mut stdout, watcher, &topic, edge, &observation).await?;
+                    match watcher.destination(edge, &topic) {
+                        Some(destination) => {
+                            publish_edge(&mut stdout, watcher, destination, edge, &observation)
+                                .await?;
+                        }
+                        // Still recorded in the baseline below, so the next
+                        // resolver that does send a push topic starts from here.
+                        // A bridge older than this adapter: the edge is lost
+                        // to every session, so it is a warning.
+                        None => warn!(
+                            topic = topic.as_str(),
+                            edge = watcher.edge_kind(edge),
+                            detail = %watcher.describe(edge),
+                            "not published: the config named no topic for this edge"
+                        ),
+                    }
                 }
                 let changed = &next != prior;
                 if changed {
@@ -562,10 +588,11 @@ fn env_u64(key: &str, default: u64) -> u64 {
 /// Parse and validate the config's topic. Split out so the invalid-topic path is
 /// unit-testable without the whole loop.
 fn topic_of(config: &Config) -> Result<Topic, AdapterError> {
-    Topic::parse(&config.topic).map_err(|source| AdapterError::InvalidTopic {
-        topic: config.topic.clone(),
-        source,
-    })
+    parse_topic(config.topic.clone())
+}
+
+fn parse_topic(topic: String) -> Result<Topic, AdapterError> {
+    Topic::parse(topic.clone()).map_err(|source| AdapterError::InvalidTopic { topic, source })
 }
 
 /// Read and parse the first line of `reader` as [`Config`], bounded by
@@ -594,11 +621,13 @@ fn read_config(reader: impl BufRead) -> Result<Config, AdapterError> {
                 owner,
                 repo,
                 number,
+                push_topic,
             } = PrFields::deserialize(&value).map_err(AdapterError::ParseConfig)?;
             Target::GithubPr {
                 owner,
                 repo,
                 number,
+                push_topic,
             }
         }
         ConfigKind::GithubReviewRequests => {
@@ -695,6 +724,7 @@ mod tests {
             owner: "o".to_string(),
             repo: "r".to_string(),
             number: 1,
+            push_topic: None,
         }
     }
 
@@ -708,7 +738,8 @@ mod tests {
             Target::GithubPr {
                 owner: "o".to_string(),
                 repo: "r".to_string(),
-                number: 1
+                number: 1,
+                push_topic: None,
             },
             "a config with no kind is a PR watch, as every resolver before ADR-0030 sent"
         );
@@ -787,6 +818,20 @@ mod tests {
                 Err(AdapterError::UnknownKind(_))
             ));
         }
+    }
+
+    #[test]
+    fn read_config_carries_the_push_topic() {
+        let input = br#"{"kind":"github-pr","topic":"github.pr.o/r#1","push_topic":"github.pr-push.o/r#1","owner":"o","repo":"r","number":1}"#;
+        assert_eq!(
+            read_config(&input[..]).unwrap().target,
+            Target::GithubPr {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+                number: 1,
+                push_topic: Some("github.pr-push.o/r#1".to_string()),
+            }
+        );
     }
 
     /// `kind: null` and an explicit `github-pr` both mean a PR watch; each kind's

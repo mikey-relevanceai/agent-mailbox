@@ -193,21 +193,20 @@ impl AdapterResolver for GithubResolver {
                 }
                 Ok(GithubResolver::resolved(watch, config))
             }
-            WatchTarget::GithubPr { repo, pr } => {
-                // The stored `repo` column is `owner/repo`; split it for the
-                // adapter's `gh --repo owner/repo` invocation.
-                let (owner, repo_name) = repo.split_once('/').ok_or_else(|| {
+            WatchTarget::GithubPr { repo, .. } => {
+                // Parsed by the same `github_pr` the supervisor binds the
+                // adapter's topics from, so the two cannot disagree (ADR-0036).
+                let pr = watch.target.github_pr().ok_or_else(|| {
                     ResolveError::Invalid(format!("watch repo {repo:?} is not owner/repo"))
-                })?;
-                let topic = topic_for_watch(watch).ok_or_else(|| {
-                    ResolveError::Invalid(format!("invalid github repo {repo:?}"))
                 })?;
                 let config = json!({
                     "kind": WatchKind::GithubPr.as_str(),
-                    "topic": topic.as_str(),
-                    "owner": owner,
-                    "repo": repo_name,
-                    "number": pr,
+                    "topic": pr.topic().as_str(),
+                    // Where the adapter publishes head moves (ADR-0036).
+                    "push_topic": pr.push_topic().as_str(),
+                    "owner": pr.owner(),
+                    "repo": pr.repo(),
+                    "number": pr.number(),
                     "interval_ms": interval_ms(watch),
                 });
                 Ok(GithubResolver::resolved(watch, config))
@@ -371,7 +370,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    use mailbox_protocol::{SlackFilter, SlackFilters, SlackWatch};
+    use mailbox_protocol::{SlackFilter, SlackFilters, SlackWatch, Topic};
 
     use crate::storage::{WatchId, WatchKind, WatchState};
 
@@ -524,11 +523,28 @@ mod tests {
         assert_eq!(config["count"], 7);
     }
 
+    /// The property ADR-0036 rests on: every topic the adapter is told to
+    /// publish on is one the host will accept from it.
+    #[test]
+    fn the_host_accepts_every_topic_the_github_pr_config_names() {
+        let watch = github_watch();
+        let resolved = GithubResolver.resolve(&watch).unwrap();
+        let bound = crate::supervisor::bound_topics(&watch).unwrap();
+        for key in ["topic", "push_topic"] {
+            let topic = Topic::parse(resolved.config.value()[key].as_str().unwrap()).unwrap();
+            assert!(bound.contains(&topic), "{key}: {topic:?}");
+        }
+    }
+
     #[test]
     fn github_pr_resolver_builds_config_from_the_watch_row() {
         let resolved = GithubResolver.resolve(&github_watch()).unwrap();
         let config = resolved.config.value();
         assert_eq!(config["topic"], "github.pr.octocat/hello-world#42");
+        assert_eq!(
+            config["push_topic"], "github.pr-push.octocat/hello-world#42",
+            "the adapter is told where head moves go (ADR-0036)"
+        );
         assert_eq!(config["owner"], "octocat");
         assert_eq!(config["repo"], "hello-world");
         assert_eq!(config["number"], 42);

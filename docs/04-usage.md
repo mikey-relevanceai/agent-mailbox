@@ -568,8 +568,8 @@ Add global `--json` for machine-readable stdout.
 | `mailbox subscribe <topic>` | Subscribe (baseline-on-subscribe). |
 | `mailbox unsubscribe <topic>` | Unsubscribe. |
 | `mailbox read [--limit <n>]` | Return unread events, advance the cursor. |
-| `mailbox watch github-pr <owner>/<repo>#<n> [--interval <secs>]` | Watch a PR: record interest, subscribe to the PR topic, and (via the daemon) spawn the shared edge-triggered `github-pr` poller. Default interval 60s. |
-| `mailbox unwatch github-pr <owner>/<repo>#<n>` | Drop this session's interest + unsubscribe; the poller stops only when the last interested session leaves. |
+| `mailbox watch github-pr <owner>/<repo>#<n> [--interval <secs>] [--push]` | Watch a PR: record interest, subscribe to the PR topic, and (via the daemon) spawn the shared edge-triggered `github-pr` poller. Default interval 60s. Add `--push` to also be woken when the PR's head moves (new commits or a force-push); see [Push wakes](#push-wakes). |
+| `mailbox unwatch github-pr <owner>/<repo>#<n>` | Drop this session's interest + unsubscribe from the PR topic and its push topic; the poller stops only when the last interested session leaves. |
 | `mailbox watch slack-channel <channel> [--interval <secs>] [--skip <filter>]…` | Watch a Slack channel's top level: each new message wakes you; thread replies do not. `<channel>` is an id (`C0C83CXLUL8`) or a Slack link. Needs a token in the Keychain — see [Slack watches](#slack-watches). |
 | `mailbox watch slack-thread <channel>/<ts> [--interval <secs>] [--skip <filter>]…` | Watch one Slack thread: each new reply wakes you. Also takes a Slack link to any message in the thread. |
 | `mailbox unwatch slack-channel <channel>` / `unwatch slack-thread <channel>/<ts>` | Stop watching. |
@@ -584,6 +584,39 @@ Add global `--json` for machine-readable stdout.
 | `mailbox agents [--json]` | List the agents you can `send` to. Works with no session; no row is then marked as you. |
 | `mailbox topics [--prefix <p>] [--json]` | List known topics with subscriber/event counts. |
 | `mailbox history [--topic <t>] [--since <d>] [--limit <n>]` | Look back through the durable log, **consuming nothing**. Newest first, each entry marked read/unread. See [Looking back through mail](#looking-back-through-mail). |
+
+### Push wakes
+
+A `github-pr` watch does not wake you when the PR's head moves unless you ask: a
+session watching its own PR learns nothing from its own push. A reviewer that needs
+to know (say, to re-check files it marked viewed) asks for it:
+
+```bash
+mailbox watch github-pr owner/repo#42 --push
+```
+
+Each poll in which the head moved (new commits, a force-push, or several pushes
+since the last poll) publishes one `head_changed` event. Its body carries
+`previous_head` and `head` as full SHAs. Its subject reads
+`pushed: c434be7 → 0805608` and links to
+`https://github.com/owner/repo/compare/<old>..<new>`. That view still loaded after a
+force-push where the PR's own files view 404ed (measured once, on a public PR; see
+the ADR). It also shows anything merged in from the base branch between the two
+heads. Commit messages and the changed paths are not in the event; read them with
+`gh`.
+
+How it works ([ADR-0036](adr/0036-pushes-wake-only-sessions-that-ask.md)): the
+poller always publishes head moves, on the PR's push topic
+`github.pr-push.owner/repo#42`, and `--push` subscribes your session to that topic.
+So it is your choice alone. Another session on the same PR is not affected, and
+nothing is refused. Watching again without `--push` turns push wakes off for you,
+and `unwatch` drops both topics. It costs no extra GitHub request: the head comes
+from the `gh pr view` call each poll already makes.
+
+A watch that existed before this version records the head on its first poll after
+the upgrade and does not wake for it. If the daemon is older than the CLI, `watch
+--push` fails and says to restart `mailbox serve`, rather than reporting a push
+subscription that is not there.
 
 ### Slack watches
 

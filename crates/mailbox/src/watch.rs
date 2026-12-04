@@ -87,6 +87,24 @@ fn describe_filters(filters: &WatchFilters) -> String {
     }
 }
 
+/// Whether a session watching a PR is woken when its head moves (ADR-0036).
+///
+/// A choice each session makes for itself, not a property of the watch: the
+/// adapter always publishes head moves on the PR's push topic, and this decides
+/// whether the session is subscribed to it. So two sessions on one PR can choose
+/// differently, and neither choice is refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushWakes {
+    /// Not woken by pushes. The default: a session that pushed to the PR it
+    /// watches learns nothing from its own push, and 16 of 27 watched PRs were
+    /// the `gh` user's own on 2026-12-03 (measured; who held each was not).
+    #[default]
+    Ignore,
+    /// Woken by every push, force-pushes included.
+    Wake,
+}
+
 /// The outcome of recording a watch: the PR topic, this session's interest
 /// refcount after attaching, and how the (aligned) subscription resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +115,9 @@ pub struct WatchRecorded {
     /// The filters stored on the watch after this call (ADR-0029, ADR-0037);
     /// `None` for a kind that has none.
     pub filters: Option<WatchFilters>,
+    /// The PR push topic this session is now subscribed to (ADR-0036); `None`
+    /// when it asked not to be woken by pushes, or for a kind with no pushes.
+    pub push_topic: Option<Topic>,
 }
 
 /// The outcome of dropping a watch: always unsubscribes the session from the PR
@@ -189,6 +210,11 @@ pub struct WatchEntry {
 /// subscribe it to the PR topic. Idempotent by `(kind, repo, pr)`: a second
 /// session watching the same PR reuses the row and bumps the refcount.
 ///
+/// `pushes` states this session's whole choice about the push topic, the way
+/// `--interval` states the interval: [`PushWakes::Wake`] subscribes it, and
+/// [`PushWakes::Ignore`] unsubscribes it, so a re-watch without `--push` stops
+/// push wakes for this session and no other.
+///
 /// Interest and subscription are recorded together because they are one user
 /// intent ("wake me about this PR"): design/01 notes the subscription "may align
 /// with watch_interest", and without the subscription a watch would (in card 08)
@@ -199,6 +225,7 @@ pub async fn record(
     supervisor: &Supervisor,
     pr: &GithubPr,
     interval: Duration,
+    pushes: PushWakes,
     session: SessionId,
 ) -> Result<WatchRecorded, WatchError> {
     let spec = WatchSpec {
@@ -208,7 +235,31 @@ pub async fn record(
         },
         interval,
     };
-    record_watch(bus, storage, supervisor, spec, pr.topic(), session).await
+    let recorded =
+        record_watch(bus, storage, supervisor, spec, pr.topic(), session.clone()).await?;
+    let push_topic = pr.push_topic();
+    let session_id = session.as_str().to_owned();
+    let push_topic = match pushes {
+        PushWakes::Wake => {
+            subscribe_one(bus, session, &push_topic).await?;
+            Some(push_topic)
+        }
+        PushWakes::Ignore => {
+            bus.unsubscribe(session, std::slice::from_ref(&push_topic))
+                .await?;
+            None
+        }
+    };
+    info!(
+        session = session_id.as_str(),
+        topic = recorded.topic.as_str(),
+        pushes = ?pushes,
+        "set the session's push wakes"
+    );
+    Ok(WatchRecorded {
+        push_topic,
+        ..recorded
+    })
 }
 
 /// Record (or reuse) the `stub` watch labelled `label`, attach `session`'s
@@ -377,6 +428,7 @@ async fn record_watch(
         interest,
         subscribe,
         filters,
+        push_topic: None,
     })
 }
 
@@ -395,7 +447,7 @@ pub async fn drop_interest(
     pr: &GithubPr,
     session: SessionId,
 ) -> Result<WatchDropped, WatchError> {
-    drop_interest_for(
+    let dropped = drop_interest_for(
         bus,
         storage,
         supervisor,
@@ -403,9 +455,13 @@ pub async fn drop_interest(
         &repo_of(pr),
         pr.number(),
         pr.topic(),
-        session,
+        session.clone(),
     )
-    .await
+    .await?;
+    // Whatever the session chose about pushes, it has stopped watching the PR.
+    bus.unsubscribe(session, std::slice::from_ref(&pr.push_topic()))
+        .await?;
+    Ok(dropped)
 }
 
 /// Drop `session`'s interest in the `stub` watch labelled `label` and unsubscribe
@@ -908,6 +964,7 @@ mod tests {
             &supervisor,
             &pr,
             Duration::from_secs(30),
+            PushWakes::Ignore,
             SessionId::new("s1"),
         )
         .await
@@ -921,6 +978,7 @@ mod tests {
             &supervisor,
             &pr,
             Duration::from_secs(30),
+            PushWakes::Ignore,
             SessionId::new("s2"),
         )
         .await
@@ -930,6 +988,55 @@ mod tests {
             storage.list_watches().await.unwrap().len(),
             1,
             "one shared watch"
+        );
+    }
+
+    /// Push wakes are each session's own choice (ADR-0036): one session opting
+    /// in neither refuses nor changes another on the same watch, a re-watch
+    /// without it opts that session back out, and unwatch drops both topics.
+    #[tokio::test]
+    async fn push_wakes_are_chosen_per_session_and_restated_by_each_watch() {
+        let (bus, storage, supervisor, _dir) = fresh().await;
+        let pr = pr(1);
+        let watch = |pushes, session: &'static str| {
+            record(
+                &bus,
+                &storage,
+                &supervisor,
+                &pr,
+                Duration::from_secs(30),
+                pushes,
+                SessionId::new(session),
+            )
+        };
+        let subs = |session: &'static str| storage.session_subscriptions(SessionId::new(session));
+
+        let author = watch(PushWakes::Ignore, "author").await.unwrap();
+        assert_eq!(author.push_topic, None);
+        let reviewer = watch(PushWakes::Wake, "reviewer").await.unwrap();
+        assert_eq!(reviewer.push_topic, Some(pr.push_topic()));
+        assert_eq!(reviewer.interest, 2, "one shared watch, nothing refused");
+
+        assert!(subs("reviewer").await.unwrap().contains(&pr.push_topic()));
+        assert!(
+            !subs("author").await.unwrap().contains(&pr.push_topic()),
+            "the author's choice is untouched by the reviewer's"
+        );
+
+        watch(PushWakes::Ignore, "reviewer").await.unwrap();
+        assert!(
+            !subs("reviewer").await.unwrap().contains(&pr.push_topic()),
+            "a re-watch without --push states the session's whole choice"
+        );
+
+        watch(PushWakes::Wake, "reviewer").await.unwrap();
+        drop_interest(&bus, &storage, &supervisor, &pr, SessionId::new("reviewer"))
+            .await
+            .unwrap();
+        let left = subs("reviewer").await.unwrap();
+        assert!(
+            !left.contains(&pr.topic()) && !left.contains(&pr.push_topic()),
+            "{left:?}"
         );
     }
 
@@ -1002,6 +1109,7 @@ mod tests {
             &supervisor,
             &pr,
             Duration::from_secs(30),
+            PushWakes::Ignore,
             session.clone(),
         )
         .await
@@ -1029,6 +1137,7 @@ mod tests {
             &supervisor,
             &watched,
             Duration::from_secs(30),
+            PushWakes::Ignore,
             SessionId::new("s1"),
         )
         .await
@@ -1066,6 +1175,7 @@ mod tests {
             &supervisor,
             &pr,
             Duration::from_secs(45),
+            PushWakes::Ignore,
             SessionId::new("s1"),
         )
         .await
@@ -1117,6 +1227,7 @@ mod tests {
             &supervisor,
             &watched,
             Duration::from_secs(30),
+            PushWakes::Ignore,
             SessionId::new("s1"),
         )
         .await
@@ -1145,6 +1256,7 @@ mod tests {
             &supervisor,
             &watched,
             Duration::from_secs(30),
+            PushWakes::Ignore,
             SessionId::new("leaver"),
         )
         .await
@@ -1155,6 +1267,7 @@ mod tests {
             &supervisor,
             &watched,
             Duration::from_secs(30),
+            PushWakes::Ignore,
             SessionId::new("stayer"),
         )
         .await

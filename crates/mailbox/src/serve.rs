@@ -76,6 +76,7 @@ use mailbox::storage::{
 };
 use mailbox::supervisor::{RestartPolicy, Supervisor, reconcile_startup};
 use mailbox::wake::Waker;
+use mailbox::watch::PushWakes;
 use mailbox::watch::WatchRecorded;
 
 use crate::control::{
@@ -662,7 +663,19 @@ async fn dispatch(ctx: &Ctx, request: Request) -> Response {
             session,
             target,
             interval_secs,
-        } => watch(bus, storage, supervisor, session, target, interval_secs).await,
+            pushes,
+        } => {
+            watch(
+                bus,
+                storage,
+                supervisor,
+                session,
+                target,
+                interval_secs,
+                pushes,
+            )
+            .await
+        }
         Request::Unwatch { session, target } => {
             unwatch(bus, storage, supervisor, session, target).await
         }
@@ -923,6 +936,7 @@ async fn watch(
     session: SessionId,
     target: GithubPrTarget,
     interval_secs: u64,
+    pushes: PushWakes,
 ) -> Response {
     let pr = match github_pr(&target) {
         Ok(pr) => pr,
@@ -934,6 +948,7 @@ async fn watch(
         supervisor,
         &pr,
         Duration::from_secs(interval_secs),
+        pushes,
         session,
     )
     .await
@@ -1097,6 +1112,7 @@ fn watched(recorded: WatchRecorded) -> Response {
         subscribe: recorded.subscribe.into(),
         skip,
         filters,
+        push_topic: recorded.push_topic,
     }
 }
 
@@ -1294,6 +1310,7 @@ mod watched_tests {
             interest: 1,
             subscribe: SubscribeOutcome::AlreadySubscribed,
             filters,
+            push_topic: None,
         }
     }
 

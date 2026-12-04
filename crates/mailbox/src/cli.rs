@@ -16,6 +16,7 @@ use tracing::{error, info, warn};
 
 use mailbox::doctor::{Reachability, WakeVerdict};
 use mailbox::storage::{SessionId, StorageConfig, SubscribeKind};
+use mailbox::watch::PushWakes;
 use mailbox_harness::hook::HookInput;
 use mailbox_protocol::{
     AdapterId, GithubLogin, GithubPr, GithubRepo, RequestRoute, ReviewRequestFilters, SlackFilter,
@@ -564,6 +565,11 @@ pub struct GithubPrWatchArgs {
     /// Poll interval in seconds (the supervised adapter's poll cadence).
     #[arg(long, default_value_t = 60)]
     pub interval: u64,
+    /// Also wake this session when the PR's head commit moves: new commits or a
+    /// force-push (ADR-0036). For a reviewer; the author already knows. Affects
+    /// only this session, and a re-watch without it turns push wakes off again.
+    #[arg(long)]
+    pub push: bool,
 }
 
 #[derive(Args, Debug)]
@@ -886,6 +892,11 @@ async fn run_watch(format: OutputFormat, args: WatchArgs) -> anyhow::Result<Exit
             session: resolve_wakeable_session_or_fail(format)?,
             target: parse_pr_spec(&gh.spec)?,
             interval_secs: gh.interval,
+            pushes: if gh.push {
+                PushWakes::Wake
+            } else {
+                PushWakes::Ignore
+            },
         },
         WatchTargetCmd::Stub(stub) => Request::WatchStub {
             session: resolve_wakeable_session_or_fail(format)?,
@@ -1218,6 +1229,9 @@ async fn request(format: OutputFormat, request: Request) -> anyhow::Result<ExitC
     if let Some(message) = unapplied_filters(&request, &response) {
         return Err(fail(format, &message));
     }
+    if let Some(message) = unapplied_push(&request, &response) {
+        return Err(fail(format, &message));
+    }
 
     if format.is_json() {
         // The typed response is already the machine-readable contract.
@@ -1264,6 +1278,35 @@ fn unapplied_filters(request: &Request, response: &Response) -> Option<String> {
          Restart `mailbox serve` with this version, then watch again",
         topic.as_str()
     ))
+}
+
+/// Why a watch reply does not confirm the push wakes asked for, if it does not.
+///
+/// The same trap as [`unapplied_filters`]: a daemon built before push topics
+/// (ADR-0036) ignores the unknown `pushes` field, records the watch, and replies
+/// with no `push_topic`. The agent would then wait for a push wake that never
+/// comes.
+fn unapplied_push(request: &Request, response: &Response) -> Option<String> {
+    let Request::Watch {
+        pushes: PushWakes::Wake,
+        ..
+    } = request
+    else {
+        return None;
+    };
+    let Response::Watched {
+        topic, push_topic, ..
+    } = response
+    else {
+        return None;
+    };
+    push_topic.is_none().then(|| {
+        format!(
+            "the running daemon recorded {} WITHOUT --push: it predates push wakes. \
+             Restart `mailbox serve` with this version, then watch again",
+            topic.as_str()
+        )
+    })
 }
 
 /// Build the edge error. In JSON mode it first prints the TYPED
@@ -1473,14 +1516,19 @@ fn render_human(response: &Response) {
             subscribe,
             skip,
             filters,
+            push_topic,
         } => {
             let skipping = match (skip, filters) {
                 (Some(skip), _) if !skip.is_empty() => format!(", skipping: {skip}"),
                 (_, Some(filters)) if !filters.is_empty() => format!(", only: {filters}"),
                 _ => String::new(),
             };
+            let pushes = match push_topic {
+                Some(push_topic) => format!(", pushes: {}", push_topic.as_str()),
+                None => String::new(),
+            };
             println!(
-                "watching {} (interest={}, subscription: {}{skipping})",
+                "watching {} (interest={}, subscription: {}{skipping}{pushes})",
                 topic.as_str(),
                 interest,
                 describe_sub(subscribe)
@@ -2656,7 +2704,54 @@ mod tests {
             subscribe: SubscribeState::AlreadySubscribed,
             skip,
             filters: None,
+            push_topic: None,
         }
+    }
+
+    fn watch_pr(pushes: PushWakes) -> Request {
+        Request::Watch {
+            session: SessionId::new("s"),
+            target: GithubPrTarget {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+                number: 1,
+            },
+            interval_secs: 60,
+            pushes,
+        }
+    }
+
+    fn watched_pr(push_topic: Option<&str>) -> Response {
+        Response::Watched {
+            topic: Topic::parse("github.pr.o/r#1").unwrap(),
+            interest: 1,
+            subscribe: SubscribeState::AlreadySubscribed,
+            skip: None,
+            filters: None,
+            push_topic: push_topic.map(|topic| Topic::parse(topic).unwrap()),
+        }
+    }
+
+    /// A daemon that predates push topics drops `pushes` and replies without a
+    /// push topic. Calling that success would promise a wake that never comes.
+    #[test]
+    fn a_reply_without_the_push_topic_asked_for_is_a_failure() {
+        let message = unapplied_push(&watch_pr(PushWakes::Wake), &watched_pr(None))
+            .expect("an old daemon's reply must not pass");
+        assert!(message.contains("WITHOUT --push"), "{message}");
+        assert!(message.contains("mailbox serve"), "{message}");
+        assert_eq!(
+            unapplied_push(
+                &watch_pr(PushWakes::Wake),
+                &watched_pr(Some("github.pr-push.o/r#1"))
+            ),
+            None
+        );
+        assert_eq!(
+            unapplied_push(&watch_pr(PushWakes::Ignore), &watched_pr(None)),
+            None,
+            "an old daemon asked for no pushes did what was asked"
+        );
     }
 
     /// A daemon that predates filters records the watch and replies with no
@@ -2707,6 +2802,7 @@ mod tests {
             subscribe: SubscribeState::AlreadySubscribed,
             skip: None,
             filters,
+            push_topic: None,
         };
         let message = unapplied_filters(&watch(arg_direct.clone()), &reply(None))
             .expect("an old daemon's reply must not pass");

@@ -45,7 +45,9 @@ use mailbox_protocol::{
 use mailbox::storage::{
     HistoryEntry, SessionId, SubscribeKind, SubscribeOutcome, TopicSummary, WatchKind, WatchState,
 };
-use mailbox::watch::{SessionResumed, SessionStatusView, StatusView, UnwatchOutcome, WatchEntry};
+use mailbox::watch::{
+    PushWakes, SessionResumed, SessionStatusView, StatusView, UnwatchOutcome, WatchEntry,
+};
 
 /// A one-shot request from a CLI client to the `serve` daemon.
 ///
@@ -95,6 +97,11 @@ pub enum Request {
         session: SessionId,
         target: GithubPrTarget,
         interval_secs: u64,
+        /// Whether this session is also woken by the PR's pushes (ADR-0036).
+        /// Defaulted so a frame from a CLI that predates `--push` still decodes,
+        /// as a watch that ignores them.
+        #[serde(default, skip_serializing_if = "is_ignore")]
+        pushes: PushWakes,
     },
     /// Drop `session`'s interest in a GitHub PR watch and unsubscribe it.
     Unwatch {
@@ -242,6 +249,10 @@ pub enum Request {
     ResumeSession { session: SessionId },
 }
 
+fn is_ignore(pushes: &PushWakes) -> bool {
+    *pushes == PushWakes::Ignore
+}
+
 /// Identity of a GitHub PR to watch/unwatch. Only `github-pr` exists for the MVP;
 /// modelled as its own struct so a second watch kind is an additive change rather
 /// than an overloaded string. The daemon validates it into a
@@ -295,6 +306,11 @@ pub enum Response {
         /// that predates them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filters: Option<ReviewRequestFilters>,
+        /// The push topic the session is now subscribed to (ADR-0036), so the
+        /// CLI can tell a daemon that subscribed it from one too old to know
+        /// `pushes`, which ignores the field and replies without this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        push_topic: Option<Topic>,
     },
     /// A watch interest op completed; `outcome` distinguishes "dropped" from
     /// "no such watch". The topic was unsubscribed either way.
@@ -855,6 +871,17 @@ mod tests {
                 number: 7,
             },
             interval_secs: 60,
+            pushes: PushWakes::Ignore,
+        });
+        round_trip_request(Request::Watch {
+            session: SessionId::new("s1"),
+            target: GithubPrTarget {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+                number: 7,
+            },
+            interval_secs: 60,
+            pushes: PushWakes::Wake,
         });
         round_trip_request(Request::WatchReviewRequests {
             session: SessionId::new("s1"),
@@ -1112,6 +1139,28 @@ mod tests {
     }
 
     #[test]
+    fn a_cli_that_predates_push_wakes_asks_for_none() {
+        let old = r#"{"version":1,"op":"watch","session":"s",
+            "target":{"owner":"o","repo":"r","number":7},"interval_secs":60}"#;
+        match decode_frame::<Request>(old).unwrap() {
+            Request::Watch { pushes, .. } => assert_eq!(pushes, PushWakes::Ignore),
+            other => panic!("expected Watch, got {other:?}"),
+        }
+    }
+
+    /// The CLI's `unapplied_push` relies on this: an old daemon's reply has
+    /// no `push_topic`, which reads as "did not subscribe you to pushes".
+    #[test]
+    fn a_reply_from_a_daemon_that_predates_push_wakes_names_no_push_topic() {
+        let old = r#"{"version":1,"result":"watched","topic":"github.pr.o/r#7",
+            "interest":1,"subscribe":{"state":"already_subscribed"}}"#;
+        match decode_frame::<Response>(old).unwrap() {
+            Response::Watched { push_topic, .. } => assert_eq!(push_topic, None),
+            other => panic!("expected Watched, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn response_round_trips_and_carries_version() {
         let resp = Response::Watched {
             topic: Topic::parse("github.pr.o/r#1").unwrap(),
@@ -1121,6 +1170,7 @@ mod tests {
             },
             skip: None,
             filters: None,
+            push_topic: Some(Topic::parse("github.pr-push.o/r#1").unwrap()),
         };
         let line = encode_frame(&resp).unwrap();
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
