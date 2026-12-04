@@ -127,11 +127,11 @@ impl Baseline {
         }
     }
 
-    /// Whether this baseline describes the set `current` finds, so diffing a
-    /// poll of `current` against it fires only real entries. `legacy` is the
-    /// query a baseline with no recorded query was taken under.
-    pub fn answers(&self, current: &str, legacy: &str) -> bool {
-        self.query.as_deref().unwrap_or(legacy) == current
+    /// The query this baseline was taken under. One written before ADR-0037
+    /// records none, and was taken under `legacy`, the unfiltered query: the
+    /// only one that code ran.
+    pub fn taken_under<'a>(&'a self, legacy: &'a str) -> &'a str {
+        self.query.as_deref().unwrap_or(legacy)
     }
 
     pub fn knows(&self, key: &str) -> bool {
@@ -327,18 +327,16 @@ mod tests {
     /// A baseline knows the query it answers; one from before the watch had
     /// filters answers the unfiltered query, the only one that code ran.
     #[test]
-    fn a_baseline_answers_only_the_query_it_was_taken_under() {
+    fn a_baseline_reports_the_query_it_was_taken_under() {
         const LEGACY: &str = "is:pr is:open archived:false review-requested:me";
         const FILTERED: &str = "is:pr is:open archived:false user-review-requested:me";
         let base = Baseline::from_observation(&Observation::new(FILTERED, []));
-        assert!(base.answers(FILTERED, LEGACY));
-        assert!(!base.answers(LEGACY, LEGACY));
+        assert_eq!(base.taken_under(LEGACY), FILTERED);
 
         let old: Baseline =
             serde_json::from_value(json!({ "requested": ["o/r#1"], "leaving": [] })).unwrap();
         assert_eq!(old.query, None);
-        assert!(old.answers(LEGACY, LEGACY));
-        assert!(!old.answers(FILTERED, LEGACY));
+        assert_eq!(old.taken_under(LEGACY), LEGACY);
     }
 
     /// The first diff against a baseline with no query records the query, so a

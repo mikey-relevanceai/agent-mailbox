@@ -10,8 +10,10 @@
 ## Context
 
 Mikey's PR Inbox Reviewer holds `mailbox watch github-review-requests
-mikey-relevanceai`. He is on broad GitHub teams (`engineering`, `infrastructure`,
-`api-node-codeowners`, `epd-skill-stewards`). He reviews only `RelevanceAI/arg`, and
+mikey-relevanceai`. He is on broad GitHub teams: the reviewer reported `engineering`,
+`infrastructure`, `api-node-codeowners` and `epd-skill-stewards` on 2026-12-02 (not
+checked against the API; ADR-0030 had checked two other teams, `arg` and
+`arg-core`). He reviews only `RelevanceAI/arg`, and
 only requests that name him. Through the reviewer he said: "I don't care about
 Relevance PRs, just drop them immediately."
 
@@ -61,6 +63,11 @@ Search requests, all on 2026-12-02 as `mikey-relevanceai`:
 - **`repo:` is case-insensitive.** On 2026-12-04, `repo:relevanceai/relevance-api-node`
   and `repo:RelevanceAI/relevance-api-node` both matched 151. The bridge lowercases
   repos, so this matters.
+- **A recount on 2026-12-04** (search only): `review-requested:mikey-relevanceai`
+  matched 147 open PRs, `team-review-requested:RelevanceAI/engineering` 144, and
+  `user-review-requested:mikey-relevanceai` 4, all four in `RelevanceAI/arg`. Those
+  four and `team-review-requested:RelevanceAI/engineering` together matched 0 open
+  PRs, so the open-PR case of the previous bullet still could not be checked.
 - **The 1,000-result cap is per query** (REST docs: "up to 1,000 results for each
   search"). A narrower query keeps further from it. Unfiltered, Mikey's queue is at 144.
 
@@ -123,7 +130,9 @@ Search requests, all on 2026-12-02 as `mikey-relevanceai`:
 ## Consequences
 
 - With `--repo RelevanceAI/arg --direct-only`, Mikey's watch would have matched 0 of
-  the 144 requests pending on 2026-12-02. Inferred: arg-only matched 0 and direct-only
+  the 144 requests pending on 2026-12-02. On 2026-12-04 it would match the 4 direct
+  `arg` requests out of 147 (inferred from the recount: the direct four are all in
+  `arg`). Inferred: arg-only matched 0 and direct-only
   matched 0, and either alone excludes them. How much of the 7-day wake volume it
   removes is inferred from the 310 relevance-api-node events. How many of the 60 arg
   events named him directly was not measured.
@@ -165,7 +174,7 @@ Search requests, all on 2026-12-02 as `mikey-relevanceai`:
   PR, so it could keep the baseline. Telling narrowing from widening means comparing
   filter sets in the adapter, all to avoid a gap of at most one interval. Rejected.
 - **`--team <slug>` to allow specific teams.** Nobody asked for it. ADR-0030 found
-  `team-review-requested:` matching no PR for the two teams it checked on 2026-10-12.
-  By 2026-12-02 `RelevanceAI/engineering` matched 144 open relevance-api-node PRs,
-  so teams now matter.
-  But what was asked for is fewer team requests, not a choice of them. Not built.
+  `team-review-requested:` matching no PR for `arg` and `arg-core` on 2026-10-12. On
+  2026-12-04 `team-review-requested:RelevanceAI/engineering` matched 144 open PRs
+  (measured), so teams now matter. But what was asked for is fewer team requests,
+  not a choice of them. Not built.

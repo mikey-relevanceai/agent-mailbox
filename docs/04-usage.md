@@ -728,12 +728,12 @@ new to set up.
   mailbox watch github-review-requests mikey-relevanceai --repo RelevanceAI/arg --direct-only
   ```
 
-  GitHub ignores a repo that does not exist, so a misspelt `--repo` silently matches
-  nothing. The flags state the whole set: watching again without them clears them.
+  GitHub ignores a repo that does not exist without an error, so a misspelt `--repo`
+  should silently match nothing. The flags state the whole set: watching again without them clears them.
   If another session also watches that login with other filters, you are refused
   and told the filters in force. Changing the filters never wakes you for requests
-  that were already pending. A request that lands while the poller restarts (at
-  most one interval) is missed.
+  that were already pending. A request that lands while the poller restarts can
+  be missed; the gap should be at most one interval (inferred, not measured).
 - **A pointer.** The wake says `review requested: owner/repo#123` and links the PR.
   Read the PR yourself.
 - **Budget.** Each poll is one GitHub search request (per 100 pending requests).

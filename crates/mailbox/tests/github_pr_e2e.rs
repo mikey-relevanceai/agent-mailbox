@@ -631,7 +631,7 @@ fn review_request_filters_narrow_the_query_and_a_change_fires_no_burst() {
                 .then_some(())
         },
     );
-    poll_until(
+    let narrow = poll_until(
         "the filtered baseline reached storage",
         Duration::from_secs(10),
         || {
@@ -639,6 +639,12 @@ fn review_request_filters_narrow_the_query_and_a_change_fires_no_burst() {
                 .baseline_row()
                 .filter(|row| row.contains("user-review-requested"))
         },
+    );
+    // The no-burst check below only means something if the narrow set really
+    // left acme/api out, so pin that the direct-only search got its own fixture.
+    assert!(
+        narrow.contains("RelevanceAI/arg#1") && !narrow.contains("acme/api"),
+        "the narrow baseline holds only the direct arg request: {narrow}"
     );
 
     let status = daemon.run_as("s1", &["--json", "status"]);

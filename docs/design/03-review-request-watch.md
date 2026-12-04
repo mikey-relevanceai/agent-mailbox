@@ -107,12 +107,13 @@ narrow the search query itself, so a PR they exclude is never fetched:
 | Flag | Query | Meaning |
 |---|---|---|
 | `--repo <owner/repo>`, repeatable | one `repo:<owner/repo>` each; they OR together | only these repos count (an allow list); none = every repo |
-| `--direct-only` | `user-review-requested:<login>` replaces `review-requested:<login>` | only requests that name the login; a PR that also requests a team still counts |
+| `--direct-only` | `user-review-requested:<login>` replaces `review-requested:<login>` | only requests that name the login; a PR that also requests a team still counts (seen on closed PRs only) |
 
 The OR across `repo:` was measured with real searches on 2026-12-02. That a PR
 asking both ways still counts was measured on closed PRs only, because no open PR
-asked both ways then; for open PRs it is inferred. A third behaviour was measured: GitHub silently ignores a `repo:` that names no repo, so a misspelt
-`--repo` matches nothing. ADR-0037 has the numbers.
+asked both ways then; for open PRs it is inferred. A third behaviour was measured:
+a `repo:` that names no repo adds nothing to the OR and raises no error. So a lone
+misspelt `--repo` should match nothing (inferred). ADR-0037 has the numbers.
 
 - **Types.** `GithubRepo` (`mailbox-protocol::github_review`) is `<login>/<name>`,
   lowercased, and parsed wherever it is decoded. Its character rule keeps it inert

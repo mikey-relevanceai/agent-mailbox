@@ -1334,6 +1334,12 @@ mod watched_tests {
                 None,
                 Some(review.clone()),
             ),
+            // None set is still echoed: the CLI reads a missing echo as an old daemon.
+            (
+                Some(WatchFilters::ReviewRequests(ReviewRequestFilters::default())),
+                None,
+                Some(ReviewRequestFilters::default()),
+            ),
         ] {
             let Response::Watched { skip, filters, .. } = watched(recorded(stored)) else {
                 panic!("expected Watched");

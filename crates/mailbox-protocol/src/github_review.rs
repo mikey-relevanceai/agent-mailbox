@@ -107,8 +107,7 @@ impl From<GithubLogin> for String {
 }
 
 /// A bound on what an untrusted arg can make us carry. 100 is believed to be
-/// GitHub's own cap on a repo name (guessed, not checked against its docs); a
-/// longer name names no repo anyway.
+/// GitHub's own cap on a repo name (guessed, not checked against its docs).
 const MAX_REPO_NAME_LEN: usize = 100;
 
 /// Why a string is not an `owner/repo` this watch accepts.
