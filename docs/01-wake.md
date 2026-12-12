@@ -262,12 +262,14 @@ The daemon logs its per-publish outcome at INFO:
 
 | Line | Means |
 |---|---|
-| `woke subscribers after publish` (`delivered` / `no_inbox` / `failed` / `quiet` / `codex_started`) | how each Claude Code subscriber fared, and how many Codex ones are being woken. Each of those gets a line of its own, below |
+| `woke subscribers after publish` (`delivered` / `no_inbox` / `failed` / `quiet` / `codex_started`) | how each Claude Code subscriber fared, and how many Codex ones have a wake on the way. Those log their own outcome, below. Publishes close together can share one wake, and a session that has read its mail by then logs only at `debug` |
 | `a subscriber has no Claude Code inbox socket, so it cannot be woken` | that session lost its socket after subscribing |
 | `could not deliver a subscriber's wake` | the socket refused the frame; the event is still durable |
 | `woke a Codex session` | `codex queue` took the wake, and the session is running |
 | `queued a wake for a Codex session without knowing whether it is running` | the session's lock could not be read; if it has ended, the wake runs when it is next resumed |
 | `no process has a subscriber's Codex session open in the daemon's CODEX_HOME` | the session ended, or uses another Codex home (`mailbox status` there says which); the event is still durable |
+| `stopped before … had taken these sessions' wakes` | the daemon was stopped with wakes still waiting; the event is still durable |
+| `a Codex wake panicked` | a bug in the bridge; the event is still durable |
 | `could not wake a Codex session` | `codex queue` failed, and the line says how; the event is still durable |
 
 ## Checking how a wake renders

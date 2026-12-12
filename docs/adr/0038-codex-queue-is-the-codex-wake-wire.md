@@ -65,7 +65,7 @@ about mail already read.
 
 - The command gets 5 seconds. Then its whole process group is killed, because an npm
   install's `codex` is a script that runs the real binary.
-- At most 8 run at once.
+- At most 8 wakes run at once.
 - A missing binary, a non-zero exit and a timeout are each logged at `warn` with the
   session and the reason. The event is durable, so the session's next `read` still
   returns it.
@@ -193,6 +193,8 @@ Codex skips a new hook until the user approves it, so the command says so.
   - After `/clear`, the old thread was still open (0.166.0). Its watches still wake it.
 - A session that ends with wakes still queued runs them all when it is next resumed, up to
   Codex's limit of 100. A burst of mail just before a `kill -9` is the bad case (inferred).
+- A wake waiting for a stuck `codex` is lost if the daemon is killed. The mail is not: it
+  surfaces on the session's next `read`, or is named in its next wake.
 - A daemon that uses another `CODEX_HOME` than a session sees that session as ended. It
   sends no wakes, and the sweep suspends its watches. `status` and `doctor` run by the
   session say `other-codex-home`; the daemon's log can only say the session is not open in

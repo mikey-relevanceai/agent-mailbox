@@ -114,6 +114,9 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 /// print`, macOS 26). Killed, it could not take a hung `codex` down with it.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
 
+/// The part of [`SHUTDOWN_GRACE`] that a stuck adapter cannot use up.
+const DRAIN_RESERVE: Duration = Duration::from_millis(500);
+
 /// How often the TTL sweeper runs, suspending interests whose session hard-died
 /// without a `SessionEnd`/`unwatch` (design/01 reconcile row).
 const DEFAULT_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
@@ -268,8 +271,12 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
     let grace = || deadline.saturating_duration_since(tokio::time::Instant::now());
     sweeper.abort();
-    if let Err(err) = supervisor.shutdown().await {
-        warn!(error = %err, "supervisor shutdown reported an error");
+    let for_adapters = grace().saturating_sub(DRAIN_RESERVE);
+    match tokio::time::timeout(for_adapters, supervisor.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!(error = %err, "supervisor shutdown reported an error"),
+        // Dropping the runtime kills them.
+        Err(_elapsed) => warn!("shutdown grace elapsed with adapters still stopping"),
     }
     drain_connections(&connections, limits.max_connections, grace()).await;
     // Last, when nothing should publish any more.

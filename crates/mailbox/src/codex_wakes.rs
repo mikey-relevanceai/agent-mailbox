@@ -168,7 +168,11 @@ impl CodexWakes {
             let (to, mail_of) = (thread.clone(), session.clone());
             match tokio::spawn(async move { wakes.wake_one(&to, mail_of).await }).await {
                 Ok(outcome) => log(&session, outcome),
-                Err(error) => error!(session = session.as_str(), %error, "a Codex wake panicked"),
+                Err(error) if error.is_panic() => {
+                    error!(session = session.as_str(), %error, "a Codex wake panicked");
+                }
+                // The daemon is stopping, and `drain` has said so.
+                Err(_cancelled) => return,
             }
             drop(permit);
 
@@ -338,7 +342,8 @@ mod tests {
         let outcome = wakes.wake_one(&thread(), session.clone()).await;
         assert!(matches!(outcome, Outcome::Delivered), "{outcome:?}");
 
-        drop(running);
+        // Not just dropped: a process another test is starting may share the file.
+        running.unlock().unwrap();
         let outcome = wakes.wake_one(&thread(), session.clone()).await;
         assert!(matches!(outcome, Outcome::NotRunning), "{outcome:?}");
         assert_eq!(fixture.read("queued"), "x\n");

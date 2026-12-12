@@ -51,8 +51,19 @@ impl Codex {
     }
 
     fn set_codex_program(&self, script: &str) {
-        std::fs::write(&self.bin, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&self.bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let draft = self.home.join("fake-codex.draft");
+        std::fs::write(&draft, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Linux will not run a file that is open for writing, and a process another test is
+        // starting could hold ours open. So `cp` writes it.
+        let mut copy = std::process::Command::new("cp");
+        assert!(
+            copy.arg("-p")
+                .args([&draft, &self.bin])
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     fn start_daemon(&self) -> Daemon {
@@ -156,6 +167,12 @@ fn err(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+/// The running Codex exits. Not just a drop: a process another test is starting may share
+/// the file, and the lock with it.
+fn close_thread(running: File) {
+    running.unlock().unwrap();
+}
+
 fn eventually(what: &str, check: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !check() {
@@ -198,7 +215,7 @@ fn nothing_is_queued_for_a_codex_session_that_is_not_running() {
     let daemon = codex.start_daemon();
     let running = codex.open_thread();
     codex.hook("session-start");
-    drop(running);
+    close_thread(running);
 
     codex.env.run_ok(&["send", SESSION, "--text", "hi"], "send");
 
@@ -323,7 +340,7 @@ fn doctor_reports_codex_sessions_with_and_without_a_daemon() {
     let _daemon = codex.start_daemon();
     eventually("the daemon checked its codex", || verdict() == "reachable");
 
-    drop(running);
+    close_thread(running);
     assert_eq!(verdict(), "gone");
     assert!(
         codex.run(&["doctor"]).status.success(),
@@ -401,7 +418,7 @@ fn a_codex_sessions_watch_lives_exactly_as_long_as_the_session() {
         watch()["state"] == "running" && watch()["interest"] == 1
     });
 
-    drop(running);
+    close_thread(running);
     eventually("the sweep dropped the ended session's watch", || {
         watch()["state"] == "stopped"
     });

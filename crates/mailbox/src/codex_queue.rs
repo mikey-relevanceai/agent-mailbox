@@ -37,9 +37,12 @@ const QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long [`CodexCli::check`] may take. Below the CLI's own wait for the answer.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// How much of what a command prints is kept, and how long to wait for the rest of it once
-/// the command has exited.
-const MAX_OUTPUT_BYTES: usize = 500;
+/// How much is kept of what a command prints. Enough of stdout to hold `queue --help`
+/// whole (1.6 kB on 0.166.0, 1.5 kB on 0.177.3); stderr goes in a log line.
+const MAX_STDOUT_BYTES: usize = 16 * 1024;
+const MAX_STDERR_BYTES: usize = 500;
+
+/// How long to wait for the rest of it once the command has exited.
 const OUTPUT_GRACE: Duration = Duration::from_millis(200);
 
 /// Added to every Codex wake. Codex shows a queued message as if the user had typed it
@@ -86,7 +89,9 @@ impl CodexQueueError {
     /// Being slow, or the daemon being out of file descriptors, says nothing about that.
     pub fn is_permanent(&self) -> bool {
         match self {
-            Self::NoHome | Self::NoBinary | Self::NoQueueCommand { .. } | Self::Exit { .. } => true,
+            Self::NoHome | Self::NoBinary | Self::NoQueueCommand { .. } => true,
+            // No code means a signal killed it, which is somebody else's doing.
+            Self::Exit { status, .. } => status.code().is_some(),
             Self::Spawn { source, .. } => {
                 matches!(
                     source.kind(),
@@ -170,8 +175,8 @@ impl CodexCli {
             tokio::select! {
                 status = child.wait() => status,
                 _ = async { tokio::join!(
-                    keep_first(&mut stdout, &mut printed),
-                    keep_first(&mut stderr, &mut complained),
+                    keep_first(&mut stdout, &mut printed, MAX_STDOUT_BYTES),
+                    keep_first(&mut stderr, &mut complained, MAX_STDERR_BYTES),
                 ) } => child.wait().await,
             }
         })
@@ -188,8 +193,8 @@ impl CodexCli {
         // Bounded, because something the command left running can hold the pipes open.
         let _ = tokio::time::timeout(OUTPUT_GRACE, async {
             tokio::join!(
-                keep_first(&mut stdout, &mut printed),
-                keep_first(&mut stderr, &mut complained),
+                keep_first(&mut stdout, &mut printed, MAX_STDOUT_BYTES),
+                keep_first(&mut stderr, &mut complained, MAX_STDERR_BYTES),
             )
         })
         .await;
@@ -204,11 +209,11 @@ impl CodexCli {
     }
 }
 
-/// Read `from` to its end, keeping the first [`MAX_OUTPUT_BYTES`] in `kept`.
-async fn keep_first(from: &mut (impl AsyncRead + Unpin), kept: &mut Vec<u8>) {
+/// Read `from` to its end, keeping the first `max` bytes in `kept`.
+async fn keep_first(from: &mut (impl AsyncRead + Unpin), kept: &mut Vec<u8>, max: usize) {
     let mut chunk = [0; 1024];
     while let Ok(read @ 1..) = from.read(&mut chunk).await {
-        let room = MAX_OUTPUT_BYTES.saturating_sub(kept.len());
+        let room = max.saturating_sub(kept.len());
         kept.extend_from_slice(&chunk[..read.min(room)]);
     }
 }
@@ -309,15 +314,24 @@ pub(crate) mod tests {
         )
     }
 
+    /// An executable `file` holding `text`. `cp` writes it, because Linux will not run a file
+    /// that is open for writing, and a process another test is starting could hold ours open.
+    fn executable(file: &Path, text: &str) {
+        let draft = file.with_extension("draft");
+        std::fs::write(&draft, text).unwrap();
+        std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg("-p")
+            .args([&draft, file])
+            .status();
+        assert!(copied.unwrap().success());
+    }
+
     /// A `codex` that runs `script`, in a directory the script can write to as `$HERE`.
     pub(crate) fn fake(dir: &Path, script: &str) -> CodexCli {
         let program = dir.join("codex");
-        std::fs::write(
-            &program,
-            format!("#!/bin/sh\nHERE='{}'\n{script}\n", dir.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let text = format!("#!/bin/sh\nHERE='{}'\n{script}\n", dir.display());
+        executable(&program, &text);
         CodexCli {
             program,
             home: dir.join("codex-home"),
@@ -454,7 +468,7 @@ pub(crate) mod tests {
         );
 
         match cli.queue(&thread(), &reminder()).await.unwrap_err() {
-            CodexQueueError::Exit { stderr, .. } => assert_eq!(stderr.len(), MAX_OUTPUT_BYTES),
+            CodexQueueError::Exit { stderr, .. } => assert_eq!(stderr.len(), MAX_STDERR_BYTES),
             other => panic!("{other:?}"),
         }
     }
@@ -463,25 +477,30 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_check_tells_a_codex_that_cannot_work_from_a_slow_one() {
         let dir = tempfile::TempDir::new().unwrap();
-        let check = |script: &str| {
+        // A new program can be slow to start the first time on macOS.
+        let settled = async |script: &str| {
             let cli = fake(dir.path(), script);
-            async move { cli.check().await }
+            loop {
+                match cli.check().await {
+                    Err(CodexQueueError::Timeout { .. }) => {}
+                    settled => return settled,
+                }
+            }
         };
 
         // The first line of the real help (0.166.0), then the general help it prints
         // instead for a command it does not know.
-        let queue_help = "echo 'Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>'";
-        let general_help = "echo 'Usage: codex [OPTIONS] [PROMPT]'";
-        // A new program can be slow to start the first time on macOS.
-        while let Err(error) = check(queue_help).await {
-            assert!(matches!(error, CodexQueueError::Timeout { .. }), "{error}");
+        settled("echo 'Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>'")
+            .await
+            .unwrap();
+        for hopeless in ["echo 'Usage: codex [OPTIONS] [PROMPT]'", "exit 127"] {
+            let error = settled(hopeless).await.unwrap_err();
+            assert!(error.is_permanent(), "{error:?}");
         }
 
-        let too_old = check(general_help).await.unwrap_err();
-        assert!(too_old.is_permanent(), "{too_old:?}");
-        let broken = check("exit 127").await.unwrap_err();
-        assert!(broken.is_permanent(), "{broken:?}");
-        let slow = check("exec sleep 60").await.unwrap_err();
+        let killed = settled("kill -9 $$").await.unwrap_err();
+        assert!(!killed.is_permanent(), "{killed:?}");
+        let slow = fake(dir.path(), "exec sleep 60").check().await.unwrap_err();
         assert!(!slow.is_permanent(), "{slow:?}");
     }
 
@@ -505,16 +524,15 @@ pub(crate) mod tests {
     async fn a_codex_script_finds_the_interpreter_beside_it() {
         let dir = tempfile::TempDir::new().unwrap();
         let cli = fake(dir.path(), "");
-        let executable = |name: &str, text: &str| {
-            let file = dir.path().join(name);
-            std::fs::write(&file, text).unwrap();
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        executable("codex", "#!/usr/bin/env agent-mailbox-test-node\n");
+        let cli_file = dir.path().join("codex");
+        executable(&cli_file, "#!/usr/bin/env agent-mailbox-test-node\n");
         let error = cli.queue(&thread(), &reminder()).await.unwrap_err();
         assert!(matches!(error, CodexQueueError::Exit { .. }), "{error:?}");
 
-        executable("agent-mailbox-test-node", "#!/bin/sh\nexit 0\n");
+        executable(
+            &dir.path().join("agent-mailbox-test-node"),
+            "#!/bin/sh\nexit 0\n",
+        );
         cli.queue(&thread(), &reminder()).await.unwrap();
     }
 

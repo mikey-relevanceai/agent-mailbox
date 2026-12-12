@@ -309,7 +309,7 @@ Two things the wake deliberately does NOT tell you:
 
 **Every wake is real mail.** You will only ever be woken with an `[agent-mailbox]`
 message — there is no "keeping you alive" nudge to ignore. When you wake, there is
-something to `mailbox read`. (Behind the scenes the bridge writes to your inbox the
+something to `mailbox read`, except in Codex after a busy spell (next paragraph). (Behind the scenes the bridge writes to your inbox the
 moment mail arrives, and nothing at all otherwise — so an idle session costs nothing
 and never sees a spurious wake.)
 
