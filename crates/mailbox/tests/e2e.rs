@@ -442,13 +442,15 @@ fn scenario_5_kill_adapter_restarts_once_then_stays_stopped() {
 // ===== Scenario 6 — bridge restart with no live interested sessions → watch NOT
 // resumed (design/01 test plan #6). ============================================
 
-/// On a bridge restart a previously-running watch is NOT resumed (the fail-safe:
-/// missed events beat a poller that outlives every session that wanted it, since
-/// there is no session-liveness probe yet). The old adapter dies WITH the first
+/// On a bridge restart a previously-running watch is NOT resumed when every session that
+/// wanted it has ended: a poller must not outlive them. The old adapter dies WITH the first
 /// daemon, and the second daemon spawns no replacement — no zombie on restart.
 #[test]
 fn scenario_6_bridge_restart_with_no_live_interest_does_not_resume() {
     let env = Env::new();
+    // A readable registry with nobody in it. A missing one proves nothing, and a watch
+    // whose sessions are unknown is resumed (ADR-0038).
+    std::fs::create_dir_all(env.sessions_dir()).unwrap();
     let d1 = env.start_daemon();
     let mut guard = env.leak_guard();
     guard.track_daemon(d1.pid());
@@ -485,7 +487,7 @@ fn scenario_6_bridge_restart_with_no_live_interest_does_not_resume() {
     guard.track_daemon(d2.pid());
 
     // reconcile_startup marks the previously-running watch stopped and does NOT
-    // resume it (no live-session probe → fail safe).
+    // resume it.
     poll_until("watch marked stopped on restart", SETTLE, || {
         (env.watch_state_interest(s)?.0 == "stopped").then_some(())
     });

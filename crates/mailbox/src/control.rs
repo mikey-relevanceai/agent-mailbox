@@ -34,6 +34,8 @@
 //! Bodies stay opaque `serde_json::Value` and are never interpreted here
 //! (ADR-0001).
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -342,7 +344,11 @@ pub enum Response {
     /// A session was resumed, or refused as having ended moments ago (ADR-0026).
     SessionResumed { outcome: ResumeState },
     /// Whether the daemon could wake the session asked about.
-    WakeChecked { verdict: WakeVerdict },
+    WakeChecked {
+        verdict: WakeVerdict,
+        /// Where the daemon looks for Codex sessions.
+        codex_home: Option<PathBuf>,
+    },
     /// A session was ended (card 11): counts of what its teardown removed from the
     /// live tables. The `dropped` names predate suspension (ADR-0026) and are kept
     /// so an older client and a newer daemon still understand each other.
@@ -456,7 +462,7 @@ pub struct AgentSummary {
     /// Its inbox topic (`agent.<session-id>`), carried explicitly so a consumer
     /// never has to re-derive the grammar.
     pub inbox: Topic,
-    /// Whether a process is still running for this session ([`mailbox::liveness`]).
+    /// Whether a process is still running for this session ([`mailbox::live_sessions`]).
     ///
     /// It says the agent EXISTS, not that it is idle or reachable: a live agent may
     /// be mid-turn, and only `mailbox doctor` proves wakeability. `false` means

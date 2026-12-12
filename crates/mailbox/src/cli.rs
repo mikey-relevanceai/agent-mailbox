@@ -15,7 +15,9 @@ use clap::{Args, Parser, Subcommand};
 use tracing::{debug, error, info, warn};
 
 use mailbox::codex_threads::CodexThreads;
-use mailbox::doctor::{DaemonVerdict, FleetReport, Reachability, SessionReport, WakeVerdict};
+use mailbox::doctor::{
+    DaemonHome, DaemonVerdict, FleetReport, Reachability, SessionReport, WakeVerdict,
+};
 use mailbox::storage::{SessionId, StorageConfig, SubscribeKind};
 use mailbox::watch::PushWakes;
 use mailbox_harness::hook::HookInput;
@@ -25,7 +27,7 @@ use mailbox_protocol::{
     stub_topic,
 };
 
-use crate::client;
+use crate::client::{self, ClientError};
 use crate::control::{
     AgentSummary, GithubPrTarget, HistoryEvent, Request, Response, ResumeState, SessionStatus,
     StatusReport, SubscribeState, TopicStatus, UnwatchResultWire, WatchKindWire, WatchStateWire,
@@ -1057,7 +1059,7 @@ async fn run_status(format: OutputFormat) -> anyhow::Result<ExitCode> {
     // `None` when nobody ran this as a session: there is then no "me" to wake, and a
     // verdict about nobody is not one of the answers `WakeVerdict` can honestly give.
     let wake = match &session {
-        Some(session) => Some(wake_verdict(&config, session).await),
+        Some(session) => Some(wake_verdict(&config, session, CHECK_WAKE_TIMEOUT).await),
         None => None,
     };
 
@@ -1409,20 +1411,22 @@ async fn resolve_wakeable_session_or_fail(format: OutputFormat) -> anyhow::Resul
     let session = resolve_session_or_fail(format)?;
     let config = StorageConfig::from_env().context("resolving storage path")?;
 
-    let cannot = match wake_verdict(&config, &session).await {
+    let cannot = match wake_verdict(&config, &session, CHECK_WAKE_TIMEOUT).await {
         // State we cannot read is not evidence of anything, so it must not produce a
-        // refusal.
-        WakeVerdict::Unknown => return Ok(session),
-        WakeVerdict::Known(Reachability::Fault(fault)) => fault.remedy(),
-        WakeVerdict::Known(Reachability::Gone) if session.harness() != Harness::ClaudeCode => {
-            "No running Codex process has this thread open, and the bridge wakes only a \
-             thread that is open."
+        // refusal. `Unregistered` may be a harness we do not support.
+        WakeVerdict::Unknown
+        | WakeVerdict::Known(Reachability::Reachable | Reachability::Unregistered) => {
+            return Ok(session);
         }
-        // `Unregistered` may be a harness we do not support, and a `Gone` Claude Code
-        // session cannot be the caller (it is running this command).
-        WakeVerdict::Known(
-            Reachability::Reachable | Reachability::Unregistered | Reachability::Gone,
-        ) => return Ok(session),
+        WakeVerdict::Known(Reachability::Fault(fault)) => fault.remedy(),
+        WakeVerdict::Known(Reachability::Gone) => match session.harness() {
+            // It is running this command, so it is the registry that is wrong.
+            Harness::ClaudeCode => return Ok(session),
+            Harness::Codex(_) => {
+                "No running Codex process has this thread open, and the bridge wakes only a \
+                 thread that is open."
+            }
+        },
     };
     Err(fail(
         format,
@@ -1434,24 +1438,41 @@ async fn resolve_wakeable_session_or_fail(format: OutputFormat) -> anyhow::Resul
     ))
 }
 
-/// `doctor` asks too, and it has to answer when the daemon is the thing that is stuck.
+/// How long a command waits, in all, for the daemon to say what it can wake. `doctor` asks
+/// too, and it has to answer when the daemon is the thing that is stuck.
 const CHECK_WAKE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Whether `session` can be woken. For a Codex session the daemon is asked too, because
-/// it is the daemon's environment that decides (ADR-0038).
-async fn wake_verdict(config: &StorageConfig, session: &SessionId) -> WakeVerdict {
+/// it is the daemon's environment that decides (ADR-0038). It gets `patience` to answer.
+async fn wake_verdict(
+    config: &StorageConfig,
+    session: &SessionId,
+    patience: Duration,
+) -> WakeVerdict {
     let local = mailbox::doctor::wake_verdict(session);
-    if session.harness() == Harness::ClaudeCode {
-        return local;
+    match session.harness() {
+        Harness::ClaudeCode => return local,
+        Harness::Codex(_) => {}
     }
     let request = Request::CheckWake {
         session: session.clone(),
     };
     let socket = config.socket_path();
-    let asked = tokio::time::timeout(CHECK_WAKE_TIMEOUT, client::send(&socket, &request));
+    let asked = tokio::time::timeout(patience, client::send(&socket, &request));
     let daemon = match asked.await {
-        Ok(Ok(Response::WakeChecked { verdict })) => DaemonVerdict::Answered(verdict),
-        Ok(Ok(_)) => DaemonVerdict::PredatesCodex,
+        Ok(Ok(Response::WakeChecked {
+            verdict,
+            codex_home,
+        })) => DaemonVerdict::Answered {
+            verdict,
+            home: DaemonHome::of(codex_home.as_deref()),
+        },
+        // How a daemon answers a request it has never heard of.
+        Ok(Ok(Response::Error { .. })) => DaemonVerdict::PredatesCodex,
+        Ok(Ok(_)) | Ok(Err(ClientError::Protocol(_))) => {
+            warn!("did not understand the bridge's answer to whether it can wake this session");
+            DaemonVerdict::NotUnderstood
+        }
         Ok(Err(error)) => {
             debug!(%error, "could not ask the bridge whether it can wake this session");
             DaemonVerdict::Unreachable
@@ -1659,7 +1680,7 @@ fn render_human(response: &Response) {
             "ended session (subscriptions dropped={subscriptions_dropped}, interests dropped={interests_dropped}, adapters stopped={adapters_stopped})"
         ),
         Response::SessionResumed { outcome } => println!("{}", describe_resume(outcome)),
-        Response::WakeChecked { verdict } => println!("wake: {}", wake_line(*verdict)),
+        Response::WakeChecked { verdict, .. } => println!("wake: {}", wake_line(*verdict)),
         // Error is handled before rendering; nothing to print here.
         Response::Error { message } => eprintln!("error: {message}"),
     }
@@ -1699,8 +1720,8 @@ fn describe_sub(state: &SubscribeState) -> String {
 /// Render the registered agent inboxes.
 ///
 /// The liveness column is stated in full rather than as a bare `live`/`idle` flag,
-/// because it is easy to over-read. It means "a Claude Code process is still running
-/// this session", which is NOT "this agent is idle" and NOT "this agent can be
+/// because it is easy to over-read. It means "a process is still running this session",
+/// which is NOT "this agent is idle" and NOT "this agent can be
 /// woken" — a live agent may be mid-turn, and `mailbox doctor` is the only thing
 /// that proves wakeability. A `send` to an agent that is not running still lands
 /// durably, so the line says so rather than leaving the reader to guess.
@@ -2095,6 +2116,19 @@ async fn run_harness_session_start(args: HookArgs) -> anyhow::Result<ExitCode> {
 
     register_inbox(&config, &session, "session-start").await;
     resume_watches(&config, &session).await;
+    // Nobody has asked to be woken yet, so there is nobody to refuse. But a message to this
+    // inbox would be lost on a daemon that cannot see the session, and the daemon can only
+    // say that it is not running, so leave the reason where somebody will look.
+    if let Some(fault) = wake_verdict(&config, &session, CHECK_WAKE_TIMEOUT)
+        .await
+        .fault()
+    {
+        error!(
+            session = %session.as_str(),
+            remedy = fault.remedy(),
+            "registered a session that nothing can wake"
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -2103,13 +2137,13 @@ async fn run_harness_session_start(args: HookArgs) -> anyhow::Result<ExitCode> {
 /// Both harnesses send a bare UUID, so only the flag our own installer wrote says which
 /// harness it belongs to.
 fn hook_session(event: &str, args: &HookArgs) -> anyhow::Result<SessionId> {
-    let session = HookInput::from_reader(std::io::stdin().lock())
+    let raw = HookInput::from_reader(std::io::stdin().lock())
         .with_context(|| format!("reading the {event} hook payload from stdin"))?
-        .session_id;
+        .raw_session_id;
     if !args.codex {
-        return Ok(session);
+        return Ok(SessionId::new(raw));
     }
-    let thread = CodexThreadId::parse(session.as_str())
+    let thread = CodexThreadId::parse(&raw)
         .with_context(|| format!("reading the thread id in Codex's {event} hook payload"))?;
     Ok(SessionId::codex(&thread))
 }
@@ -2683,24 +2717,23 @@ fn render_skill_report(
 ///
 /// Read-only, and it answers with no daemon, so it still works when the daemon is the
 /// broken thing. A daemon that is there is asked about Codex sessions, because it is the
-/// one that runs `codex` (ADR-0038). It no longer *probes*: there is nothing to bump and nothing to wait for.
-/// Reachability is now two readable facts — is the process alive, and did Claude Code
-/// bind it an inbox socket — so this is a read, not an experiment (ADR-0021).
+/// one that runs `codex` (ADR-0038).
+///
+/// It no longer *probes*: there is nothing to bump and nothing to wait for. Reachability
+/// is now two readable facts — is the process alive, and did Claude Code bind it an inbox
+/// socket — so this is a read, not an experiment (ADR-0021).
 ///
 /// That also removes the caveat the probe carried: a session could not measure itself,
 /// because running the command made it busy. A read has no such blind spot, so
 /// `doctor` now reports honestly on the session that invoked it.
 ///
 /// **Exits 1 if any session is a fault**, so a supervisor can gate on it.
-///
-/// Codex sessions are reported too (ADR-0038). For those it asks the daemon when there
-/// is one, since the daemon's environment decides, and answers from its own otherwise.
 async fn run_doctor(format: OutputFormat, args: DoctorArgs) -> anyhow::Result<ExitCode> {
     let (claude, codex) = match args.session {
-        Some(session) if session.harness() == Harness::ClaudeCode => {
-            (claude_report(Some(session))?, Vec::new())
-        }
-        Some(session) => (FleetReport::default(), vec![session]),
+        Some(session) => match session.harness() {
+            Harness::ClaudeCode => (claude_report(Some(session))?, Vec::new()),
+            Harness::Codex(_) => (FleetReport::default(), vec![session]),
+        },
         None => {
             let codex: Vec<SessionId> = CodexThreads::open()
                 .threads()
@@ -2717,9 +2750,12 @@ async fn run_doctor(format: OutputFormat, args: DoctorArgs) -> anyhow::Result<Ex
 
     let mut report = claude;
     let config = StorageConfig::from_env().context("resolving storage path")?;
+    // One wait for all of them, or a stuck daemon would cost one per session.
+    let deadline = tokio::time::Instant::now() + CHECK_WAKE_TIMEOUT;
     for session in codex {
+        let patience = deadline.saturating_duration_since(tokio::time::Instant::now());
         report.sessions.push(SessionReport {
-            verdict: wake_verdict(&config, &session).await,
+            verdict: wake_verdict(&config, &session, patience).await,
             name: None,
             session,
         });
@@ -2764,7 +2800,7 @@ fn claude_report(only: Option<SessionId>) -> anyhow::Result<FleetReport> {
     // An unreadable sessions directory is UNKNOWN, not empty: reporting every session
     // as `gone` would be a confident lie, which is the failure mode this command exists
     // to end.
-    let live = mailbox::doctor::live_from(&registry).context(
+    let live = mailbox::claude_registry::live_from(&registry).context(
         "could not read Claude Code's sessions directory, so no session's reachability \
          can be determined",
     )?;
@@ -3199,7 +3235,7 @@ mod tests {
 
         for (fault, label) in [
             (WakeFault::NoInbox, "no-inbox"),
-            (WakeFault::NoCodexBinary, "no-codex-binary"),
+            (WakeFault::NoUsableCodex, "no-usable-codex"),
             (WakeFault::OtherCodexHome, "other-codex-home"),
             (WakeFault::OldBridge, "old-bridge"),
         ] {

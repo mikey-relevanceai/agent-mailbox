@@ -48,8 +48,8 @@
 //! # Bridge restart (resume iff a live session wants it)
 //!
 //! [`reconcile_startup`] restores the invariant on daemon start: it resumes a
-//! watch iff some session holding an interest in it still has a live Claude Code
-//! process (ADR-0017's probe), and marks the rest `Stopped`, clearing their stale
+//! watch iff some session holding an interest in it is not known to have ended
+//! ([`crate::live_sessions`]), and marks the rest `Stopped`, clearing their stale
 //! pids.
 //! That is design/01 rule 6 as written — the rule always wanted this and only
 //! defaulted to "never resume" for want of a liveness probe. Resuming nothing is
@@ -82,7 +82,8 @@ use crate::bus::Bus;
 use crate::clock::now_millis;
 use crate::host::subprocess::{AdapterSpec, BoundTopics, SubprocessTransport};
 use crate::host::{AdapterConfig, AdapterExit, AdapterHost, BaselineSink};
-use crate::liveness::{LiveSessions, Liveness};
+use crate::live_sessions::LiveSessions;
+use crate::liveness::Liveness;
 use crate::storage::{
     Pid, Storage, StorageError, Watch, WatchId, WatchKind, WatchState, WatchTarget,
 };
@@ -349,14 +350,15 @@ impl Supervisor {
 ///
 /// [ADR-0017](../../docs/adr/0017-daemon-bumps-the-sentinel.md) supplies the probe
 /// rule 6 was waiting for: whether a session still has a process
-/// ([`crate::liveness`]) — the same signal the TTL sweeper trusts. Rule 6's condition is therefore now decidable,
-/// and this implements it as written. (ADR-0009 answered the same question from the
+/// ([`crate::live_sessions`]) — the same signal the TTL sweeper trusts. Rule 6's
+/// condition is therefore now decidable, and this implements it as written. (ADR-0009 answered the same question from the
 /// detached watcher's pidfile; that watcher is gone, and its pidfile routinely
 /// outlived the agent it belonged to.)
 ///
 /// # What it does
 ///
-/// A watch is resumed iff some session holding an interest in it is in `live`. That
+/// A watch is resumed iff some session holding an interest in it is live, or `live`
+/// cannot tell. That
 /// covers both a watch left `Running` by the previous daemon and one left `Stopped`
 /// **with interest still attached** — an inconsistent state that the old no-resume
 /// path itself created, and which would otherwise never heal, since `Stopped` means
@@ -395,9 +397,12 @@ pub async fn reconcile_startup(
         }
 
         let sessions = storage.list_watch_interest_sessions(watch.id).await?;
-        let liveness = |of| sessions.iter().any(|s| live.liveness(s) == of);
+        // Unknown counts as wanted. Nothing retries a watch that was not started here, so
+        // skipping it could leave a running session deaf; the sweep stops it if the
+        // session turns out to have ended.
+        let wanted = |session| live.liveness(session) != Liveness::NotLive;
 
-        if liveness(Liveness::Live) {
+        if sessions.iter().any(wanted) {
             // `ensure_running` owns the state transition (and is idempotent), so
             // the stale pid is replaced by the new child's rather than cleared.
             supervisor.ensure_running(watch.id).await?;
@@ -407,14 +412,8 @@ pub async fn reconcile_startup(
                 repo = %watch.target.repo_column(),
                 pr = watch.target.pr_column(),
                 interested = sessions.len(),
-                "resumed watch on startup; an interested session is still running (design/01 rule 6)"
-            );
-        } else if liveness(Liveness::Unknown) {
-            warn!(
-                watch = watch.id.get(),
-                state = ?watch.state,
-                interested = sessions.len(),
-                "left a watch alone on startup; could not tell whether an interested session is running"
+                proven_live = sessions.iter().any(|session| live.is_live(session)),
+                "resumed watch on startup; an interested session is not known to have ended (design/01 rule 6)"
             );
         } else if let WatchState::Running { pid } = watch.state {
             // Write the state first, then log what happened — never log the write
@@ -539,8 +538,7 @@ enum Command {
     },
     Sweep {
         ttl: Duration,
-        /// The sessions with a live Claude Code process — the sweep's liveness
-        /// evidence. Passed per-call for the same reason `ttl` is: it is the
+        /// Which sessions still have a process — the sweep's liveness evidence. Passed per-call for the same reason `ttl` is: it is the
         /// caller's measurement, not supervisor state.
         live: LiveSessions,
         reply: oneshot::Sender<Result<Vec<WatchId>, SupervisorError>>,
@@ -1088,17 +1086,15 @@ impl Actor {
         Ok(())
     }
 
-    /// Refresh the interests of every session that still has a Claude Code process,
-    /// then sweep what is left stale and stop the adapter of any watch swept to zero.
+    /// Refresh the interests of every session not known to have ended, then sweep what is left stale and stop the adapter of any watch swept to zero.
     ///
     /// The refresh pass is what makes the TTL safe (ADR-0009, superseded by
     /// ADR-0017). An idle session is SILENT by design — zero turns, zero requests —
     /// so silence carries no information about whether it is alive, and a TTL keyed
     /// on the session's own traffic reaps exactly the healthy idle sessions the
-    /// on-demand wake exists to enable. Liveness therefore comes from the process
-    /// table: Claude Code carries the session id in its own argv, so "is this agent
-    /// still running?" is answerable from outside with no agent cooperation, no timer
-    /// in the harness and no model turn. That makes the invariant *an interest lives
+    /// on-demand wake exists to enable. Liveness therefore comes from
+    /// [`crate::live_sessions`], so "is this agent still running?" is answerable from
+    /// outside with no agent cooperation, no timer in the harness and no model turn. That makes the invariant *an interest lives
     /// iff its session's agent lives*, and leaves the TTL as what it was always
     /// documented to be: the backstop for a session that hard-died without a
     /// `SessionEnd`.

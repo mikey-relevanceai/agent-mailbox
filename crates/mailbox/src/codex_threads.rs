@@ -8,32 +8,21 @@
 //! same question of the kernel that `kill(pid, 0)` asks for a Claude Code session.
 //!
 //! The question is asked without taking the lock. Codex refuses to open a thread whose
-//! lock is taken ("already has an active writer"), so even a momentary `flock` here
-//! could make a session fail to start.
+//! lock is held ("This conversation is open in another app", 0.166.0), so even a momentary
+//! `flock` here could make a session fail to start.
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tracing::{debug, warn};
 
-use mailbox_harness::home::{CODEX_DIR, ENV_CODEX_HOME};
+use mailbox_harness::home::codex_home_in_use;
 use mailbox_protocol::CodexThreadId;
 
 use crate::liveness::Liveness;
 
 const LOCKS_SUBDIR: &str = "thread-writer-locks";
-
-/// The Codex home this process's environment names: `CODEX_HOME`, else `~/.codex`.
-///
-/// Codex's own rule, so `AGENT_MAILBOX_HOME` has no say: it moves where the install
-/// commands write, and Codex does not read it.
-pub fn codex_home_from_env() -> Option<PathBuf> {
-    let set = |key| std::env::var_os(key).filter(|value| !value.is_empty());
-    set(ENV_CODEX_HOME)
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(set("HOME")?).join(CODEX_DIR)))
-}
 
 /// A point-in-time read of one Codex home's thread locks. Never cached, like
 /// [`crate::claude_registry::ClaudeRegistry`].
@@ -46,14 +35,16 @@ pub struct CodexThreads {
 impl CodexThreads {
     /// Read the home this process's environment names.
     pub fn open() -> Self {
-        codex_home_from_env()
+        codex_home_in_use()
             .map(|home| Self::read_home(&home))
             .unwrap_or_default()
     }
 
     pub fn read_home(home: &Path) -> Self {
         let dir = home.join(LOCKS_SUBDIR);
-        let entries = match std::fs::read_dir(&dir) {
+        // All or nothing: a thread missing from half a listing would read as ended.
+        let listing = std::fs::read_dir(&dir).and_then(Iterator::collect::<Result<Vec<_>, _>>);
+        let entries = match listing {
             Ok(entries) => entries,
             // The ordinary state of a machine without Codex, so not a warning.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -70,7 +61,7 @@ impl CodexThreads {
             }
         };
         let threads = entries
-            .flatten()
+            .into_iter()
             .filter_map(|entry| {
                 let path = entry.path();
                 // Skips Codex's own `.coordination.lock`.
@@ -82,6 +73,14 @@ impl CodexThreads {
             .collect();
         Self {
             threads: Some(threads),
+        }
+    }
+
+    /// A readable home in which exactly these threads are open.
+    pub fn of_running(threads: impl IntoIterator<Item = CodexThreadId>) -> Self {
+        let live = |thread| (thread, Liveness::Live);
+        Self {
+            threads: Some(threads.into_iter().map(live).collect()),
         }
     }
 
@@ -158,8 +157,10 @@ fn is_locked(file: &File) -> std::io::Result<bool> {
 /// 1: -> FLOCK  ADVISORY  WRITE 4243 fd:01:1311768 0 EOF     (waiting, not holding)
 /// ```
 ///
-/// Matched on the inode alone. The device beside it is the superblock's, which on btrfs
-/// is not the one `stat` reports, so comparing it would call a live session dead there.
+/// Matched on the inode alone. The device beside it is the superblock's, and a filesystem
+/// may report another one to `stat` (btrfs does, for subvolumes; not tested here).
+/// Comparing them would then call a live session dead. Two files that share an inode
+/// number across filesystems cost at most a stale turn.
 #[cfg(any(test, not(target_os = "macos")))]
 fn flock_held_on(table: &str, inode: u64) -> bool {
     table.lines().any(|line| {

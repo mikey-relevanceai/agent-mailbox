@@ -339,7 +339,7 @@ On a Homebrew install, pass the same `--mailbox-bin` as for Claude Code.
 
 **Then approve the hooks once.** The next time Codex starts it says `Hooks need review`.
 Review them and trust the two `mailbox harness …` ones. Codex skips them until you do,
-and then the session cannot be messaged. Changing the hook, for example with another
+and until then the session cannot be messaged. Changing the hook, for example with another
 `--mailbox-bin`, makes Codex ask again.
 
 Hooks that other tools put in `hooks.json` keep their place, so Codex does not ask about
@@ -349,7 +349,7 @@ Then check it, from a command inside a Codex session that has taken a turn:
 `mailbox status` should say `wake: reachable`. [01-wake](01-wake.md#codex-sessions) lists
 the other verdicts and what to do about each. Two needs of the daemon's are easy to miss:
 
-- It has to find `codex`. If yours is somewhere unusual, such as a Node version manager's
+- It has to find a `codex` that runs. If yours is somewhere unusual, such as a Node version manager's
   directory, set `MAILBOX_CODEX_BIN` for the daemon.
 - It has to use the same `CODEX_HOME` as your sessions, if you set one.
 

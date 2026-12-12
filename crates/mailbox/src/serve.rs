@@ -70,7 +70,7 @@ use mailbox_protocol::{
 };
 
 use mailbox::bus::Bus;
-use mailbox::liveness::LiveSessions;
+use mailbox::live_sessions::LiveSessions;
 use mailbox::resolver::DefaultResolver;
 use mailbox::storage::{
     HistoryScope, SessionId, Storage, StorageConfig, SubscribeKind, WatchFilters, history_cutoff,
@@ -114,7 +114,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const DEFAULT_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Interests older than this are swept. The sweeper refreshes the last-seen of
-/// every session that still has a live Claude Code process (ADR-0017), so an
+/// every session that is still running, or may be (ADR-0017, ADR-0038), so an
 /// interest only ages out once its agent has been gone for the whole TTL — i.e.
 /// once the session has genuinely died without a `SessionEnd`. Generous by
 /// design: it doubles as the grace period for a momentarily unreadable process
@@ -197,11 +197,9 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
         );
         PathBuf::new()
     });
-    let codex_home = mailbox::codex_threads::codex_home_from_env();
-    let bus = Bus::with_waker(
-        storage.clone(),
-        Waker::new(&sessions_dir).with_codex_home(codex_home.clone()),
-    );
+    let codex_home = mailbox_harness::home::codex_home_in_use();
+    let waker = Waker::start(&sessions_dir, codex_home.clone());
+    let bus = Bus::with_waker(storage.clone(), waker.clone());
 
     // 4. Build the watch supervisor with the default resolver: a `stub` watch
     //    spawns the reference adapter (card 09) and a `github-pr` watch spawns the
@@ -216,13 +214,13 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
     );
 
     // 5. Reconcile the previous daemon's watches: resume the ones a live session
-    //    still wants (proved by its Claude Code process — ADR-0017's probe), stop
+    //    still wants (proved by its process — ADR-0017, ADR-0038), stop
     //    the rest. Must run AFTER the supervisor exists, since resuming spawns
     //    through it. An idle session takes zero turns and can never re-`watch`, so a
     //    watch not resumed here stays dead for that session's life.
     //
     //    An unreadable session source proves nothing about its sessions, so a watch
-    //    held only by those is left as it is.
+    //    held only by those is resumed too.
     reconcile_startup(&storage, &supervisor, &LiveSessions::read()).await?;
 
     // 6. We hold the lock, so any leftover socket node is provably stale.
@@ -266,6 +264,8 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
         warn!(error = %err, "supervisor shutdown reported an error");
     }
     drain_connections(&connections, limits.max_connections).await;
+    // Last, when nothing can publish any more.
+    waker.drain(SHUTDOWN_GRACE).await;
     if let Err(err) = std::fs::remove_file(&socket_path)
         && err.kind() != io::ErrorKind::NotFound
     {
@@ -744,9 +744,13 @@ async fn dispatch(ctx: &Ctx, request: Request) -> Response {
         } => history(storage, session, topic, within_ms, limit).await,
         Request::EndSession { session } => end_session(storage, supervisor, session).await,
         Request::ResumeSession { session } => resume_session(storage, supervisor, session).await,
-        Request::CheckWake { session } => Response::WakeChecked {
-            verdict: mailbox::doctor::wake_verdict(&session),
-        },
+        Request::CheckWake { session } => {
+            let (verdict, codex_home) = mailbox::doctor::daemon_wake_verdict(&session).await;
+            Response::WakeChecked {
+                verdict,
+                codex_home,
+            }
+        }
     }
 }
 

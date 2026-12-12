@@ -42,7 +42,13 @@ impl Codex {
         codex
     }
 
+    /// Run `script` for each message. `queue --help`, which checks that the program works,
+    /// succeeds without running it.
     fn set_codex(&self, script: &str) {
+        self.set_codex_program(&format!("[ \"$2\" = --help ] && exit 0\n{script}"));
+    }
+
+    fn set_codex_program(&self, script: &str) {
         std::fs::write(&self.bin, format!("#!/bin/sh\n{script}\n")).unwrap();
         std::fs::set_permissions(&self.bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -168,7 +174,7 @@ fn a_message_to_an_idle_codex_session_is_queued_as_a_turn() {
         "send",
     );
 
-    // The publish waits for the queueing, so there is nothing to poll for.
+    eventually("the wake was queued", || !codex.queued().is_empty());
     assert_eq!(
         codex.queued(),
         [format!(
@@ -194,8 +200,45 @@ fn nothing_is_queued_for_a_codex_session_that_is_not_running() {
 
     codex.env.run_ok(&["send", SESSION, "--text", "hi"], "send");
 
-    assert_eq!(codex.queued(), Vec::<String>::new());
     assert_eq!(codex.unread_messages(), 1, "the mail is still there");
+    // Wakes go out in order, so one that arrives proves the one before it was not sent.
+    let _running_again = codex.open_thread();
+    codex.env.run_ok(
+        &["send", SESSION, "--text", "hi", "--subject", "second"],
+        "send",
+    );
+    eventually("the second wake was queued", || !codex.queued().is_empty());
+    let queued = codex.queued();
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert!(queued[0].contains("second"), "{queued:?}");
+}
+
+/// An adapter's unread output is dropped a few seconds after it exits. If storing an event
+/// waited for `codex`, a stuck one would lose events for every subscriber.
+#[test]
+fn a_stuck_codex_costs_no_events() {
+    let codex = Codex::new();
+    codex.set_codex("exec sleep 60");
+    let _daemon = codex.start_daemon();
+    let _running = codex.open_thread();
+
+    let out = codex.run(&[
+        "watch",
+        "stub",
+        "demo",
+        "--interval-ms",
+        "1",
+        "--count",
+        "5",
+    ]);
+    assert!(out.status.success(), "{}", err(&out));
+
+    let started = Instant::now();
+    eventually("every event was stored", || {
+        let history = codex.run_json(&["history", "--topic", "stub.demo"]);
+        history["events"].as_array().unwrap().len() == 5
+    });
+    assert!(started.elapsed() < Duration::from_secs(4), "held up");
 }
 
 #[test]
@@ -223,7 +266,7 @@ fn a_codex_session_the_daemon_cannot_wake_is_told_so_and_refused() {
     std::fs::create_dir_all(other_home.join("thread-writer-locks")).unwrap();
 
     for (home, bin, verdict) in [
-        (codex.home.as_path(), nowhere, "no-codex-binary"),
+        (codex.home.as_path(), nowhere, "no-usable-codex"),
         (
             other_home.as_path(),
             codex.bin.as_path(),
@@ -247,6 +290,14 @@ fn a_codex_session_the_daemon_cannot_wake_is_told_so_and_refused() {
     }
 
     let _daemon = codex.start_daemon();
+    // An npm install whose `node` is missing, and a version with no `queue` command.
+    for script in ["exit 127", "echo 'unrecognized subcommand' >&2; exit 2"] {
+        codex.set_codex_program(script);
+        // Not at once: macOS can take longer to start a new program for the first time than
+        // the check allows, and a slow one is not called broken.
+        eventually(script, || codex.wake() == "no-usable-codex");
+    }
+    codex.set_codex("exit 0");
     assert_eq!(codex.wake(), "reachable");
     let accepted = codex.run(&["subscribe", "t.a"]);
     assert!(accepted.status.success(), "{}", err(&accepted));

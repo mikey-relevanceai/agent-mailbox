@@ -3,9 +3,8 @@ name: agent-mailbox
 description: >-
   Wake this idle Claude Code or Codex agent when the world changes — a watched
   GitHub PR is merged, gains a merge conflict, a review, or a CI failure (or, with
-  `--push`, a push); someone newly
-  asks a watched GitHub user to review a PR; a watched Slack channel or thread
-  gets a new message; someone @mentions or DMs the Slack bot — or message a PEER AGENT
+  `--push`, a push); someone newly asks a watched GitHub user to review a PR; a
+  watched Slack channel or thread gets a new message; someone @mentions or DMs the Slack bot — or message a PEER AGENT
   directly and wake it in its own session (`mailbox agents` to find it, `mailbox
   send` to poke it). Replaces the older agent-ipc / agent-ipc-github skills. Use
   when the agent should go idle (or do other work) and be nudged to react to an
@@ -23,10 +22,10 @@ read the two hard rules below.
 
 ## Two hard rules (this is the whole point)
 
-1. **NEVER re-arm.** Do not run any arm/listen command after a wake. There is
-   nothing to arm: the bridge starts a turn in your session when mail lands. **Just ending your turn is the correct, complete action.** If
-   you catch yourself about to "re-arm listening," stop — there was never anything
-   armed, and nothing decays.
+1. **NEVER re-arm.** Do not run any arm/listen command after a wake. There is nothing to
+   arm: the bridge starts a turn in your session when mail lands. **Just ending your
+   turn is the correct, complete action.** If you catch yourself about to "re-arm
+   listening," stop — there was never anything armed, and nothing decays.
 2. **NEVER spawn a background poller.** Do not run `gh-watch.sh`, and do not
    background a `while true; gh …; sleep` loop or anything like it. To watch a
    PR, declare a `watch` — the bridge daemon owns and supervises the poller (one
@@ -38,10 +37,10 @@ zombie pollers and lost wakes.
 ## Your session identity is automatic
 
 `mailbox` knows which session you are, from the `$CLAUDE_CODE_SESSION_ID` that Claude
-Code sets for every command you run, or the `$CODEX_THREAD_ID` that Codex sets. There is **no `--session` flag** — just run the
-commands below. `mailbox status` shows who you are and whether anything can wake you
-(and works even if the bridge is down, though those two lines are all it can tell you
-then).
+Code sets for every command you run, or the `$CODEX_THREAD_ID` that Codex sets. There is
+**no `--session` flag** — just run the commands below. `mailbox status` shows who you
+are and whether anything can wake you (and works even if the bridge is down, though
+those two lines are all it can tell you then).
 
 If a command is refused because **both** variables are set, one agent was started from
 inside the other. Drop the one that is not yours, as the message says. If you are Codex:
@@ -344,11 +343,11 @@ counts. It does not consume events.
 
 The two top lines answer different questions, and the first is the load-bearing one:
 
-- **`wake: reachable`** — mail can reach you while you are idle. `wake: no-inbox` (or, in
-  Codex, `no-codex-binary`, `other-codex-home` or `old-bridge`) means nothing can, and
-  you should act exactly as for a refusal above. `unregistered` (not a Claude Code session, as far as
-  Claude Code knows) and `unknown` (its session registry could not be read) are neither
-  a fault nor a promise.
+- **`wake: reachable`** — mail can reach you while you are idle. `wake: no-inbox` (or,
+  in Codex, `no-usable-codex`, `other-codex-home` or `old-bridge`) means nothing can,
+  and you should act exactly as for a refusal above. `unregistered` (not a Claude Code
+  session, as far as Claude Code knows) and `unknown` (its session registry could not be
+  read) are neither a fault nor a promise.
 - **`inbox topic: agent.<id> (registered)`** — peers can `send` to you. This is about
   the bus, not about being woken: a `registered` inbox topic on a `no-inbox` session
   means mail will pile up unread with nothing to announce it.

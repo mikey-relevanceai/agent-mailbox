@@ -21,7 +21,7 @@ codex queue --thread <thread id> --message <text>
 ```
 
 It stores the text in Codex's own queue. The process that has the thread open starts a
-turn with it as soon as the session is idle.
+turn with it once the session is idle.
 
 ### What was measured
 
@@ -30,13 +30,14 @@ provider. "Both" means Codex 0.166.0 and 0.177.3.
 
 | Question | Result |
 |---|---|
-| Does it wake an idle session? | Yes, both. The turn had started within 7 s of `mailbox send`; about 4 s in an earlier timing of `codex queue` alone |
+| Does it wake an idle session? | Yes, both. On 0.166.0 the turn started 0.7 to 9.5 s after the message was queued (8 sends). That looks like a poll every 10 s or so (inferred). It worked for a `workspace-write` session too (0.166.0) |
 | How long does the command take? | 0.044 s (0.166.0), with launchd's `PATH`, no terminal and cwd `/` |
 | A send mid-turn? | Waits, then runs as its own turn, in order. The running turn is not interrupted. Tried while the model was replying (both) and during a tool call (0.166.0) |
 | A send to an **ended** session? | **Exits 0.** The message stays queued (0.166.0) |
 | A send to an unknown thread? | Exits 1, `no rollout found for thread id` (0.166.0) |
 | A 101st queued message? | Exits 1, `queue cannot contain more than 100 submissions` (0.166.0) |
 | What shows a session is running? | Its process holds a `flock` on `$CODEX_HOME/thread-writer-locks/<thread id>.lock`. A clean exit removes the file. `kill -9` leaves the file and drops the lock |
+| What does a held lock do to another Codex? | It will not open the thread: "This conversation is open in another app" (0.166.0) |
 | Can that lock be read without taking it? | On macOS, yes: `fcntl(F_GETLK)` reports it. It does not give the holder's pid |
 | What does a command run by Codex see? | `CODEX_THREAD_ID`. It also sees a `CLAUDE_CODE_SESSION_ID` that Codex itself inherited |
 | Which hooks fire? | `SessionStart` on the **first turn**, not at launch. `SessionEnd` on `/quit`. Both carry the thread id as `session_id` |
@@ -47,20 +48,28 @@ provider. "Both" means Codex 0.166.0 and 0.177.3.
 ### 1. The daemon wakes a Codex session by running `codex queue`
 
 The process that commits the event runs the command, as it writes the inbox socket for
-Claude Code. There is no hop between them and no second way to try. The session id says
-which wire to use, so neither wire is a fallback for the other.
+Claude Code. There is no other process between them and no second way to try. The session
+id says which wire to use, so neither wire is a fallback for the other.
+
+**A publish does not wait for `codex`.** It hands its Codex wakes to one task in the
+daemon, which takes them in the order they were published. An adapter's events are stored
+one at a time, and what it has written but we have not read is dropped 5 seconds after it
+exits. If each event waited for a `codex` that hangs, events would be lost, for Claude Code
+subscribers too.
 
 - The command gets 5 seconds. Then its whole process group is killed, because an npm
   install's `codex` is a script that runs the real binary.
-- Codex wakes of one publish run side by side, so one that hangs does not delay the rest.
+- Codex wakes of one publish run side by side, at most 8 at once.
 - A missing binary, a non-zero exit and a timeout are each logged at `warn` with the
-  reason and counted as `failed`. The event is durable, so the session's next `read`
-  still returns it.
+  reason and counted as `failed`. So is a publish that finds 256 others already waiting.
+  The event is durable, so the session's next `read` still returns it.
+- Shutdown waits up to 5 seconds for wakes in progress, and logs how many it gave up on.
 
 `codex` is looked for in `MAILBOX_CODEX_BIN`, then `PATH`, then `/opt/homebrew/bin`,
 `/usr/local/bin` and `~/.local/bin`. The fixed places are there because launchd's `PATH`
 holds none of them. A set `MAILBOX_CODEX_BIN` that does not work is a fault, and nothing
-else is tried.
+else is tried. It runs with its own directory first on `PATH`, because npm and nvm put the
+`node` it needs there.
 
 ### 2. A Codex session's id says it is Codex: `codex-<thread id>`
 
@@ -90,40 +99,43 @@ evidence as the process table (ADR-0017): the kernel ends it when the process di
 lock *file* proves nothing and is never used as evidence.
 
 The check must not take the lock, even for a moment. Codex refuses to open a thread whose
-lock is taken. So macOS uses `F_GETLK` and Linux reads `/proc/locks`.
+lock another Codex holds, so ours would probably stop it too (inferred). So macOS uses `F_GETLK` and Linux reads `/proc/locks`.
 
 Liveness has three answers: live, not live, and unknown. It is read per harness, so an
 unreadable Codex directory says nothing about Claude Code sessions, or the reverse.
 
 | Reader | Live | Not live | Unknown |
 |---|---|---|---|
-| Wake | queue it | send nothing, count `not_running` | queue it |
+| Wake | queue it | send nothing, count `not_running` | queue it, count `unproven` |
 | TTL sweep | keep the watches | let them age out | keep the watches |
-| Startup resume | start the watch | stop it | leave it as it is |
+| Startup resume | start the watch | stop it | start the watch |
 
 A session that is not live gets nothing because `codex queue` would accept the message,
 and it would run as a stale turn at the next resume. An unknown one is queued anyway: a
-stale turn costs less than a live session that is never told.
+stale turn costs less than a live session that is never told. For the same reason a
+restart now starts the watches of unknown sessions, Claude Code's included. They used to be
+left stopped, and nothing started them later.
 
 ### 4. The daemon answers whether a Codex session can be woken
 
 The daemon runs `codex`, with its own `PATH` and its own `CODEX_HOME`. The session may
 see a binary or a home that the daemon does not. So `status`, `doctor`, `subscribe` and
 `watch` ask the daemon (a new `check_wake` request) and combine its answer with what they
-see themselves:
+see themselves. The daemon runs `codex queue --help` before it says yes, because a file
+that exists may not run, and an old `codex` may have no `queue`:
 
 | Verdict | Meaning |
 |---|---|
 | `reachable` | The daemon sees the session running and has a `codex` to wake it with |
-| `no-codex-binary` | The daemon found no `codex` |
-| `other-codex-home` | We see the session running and the daemon does not |
+| `no-usable-codex` | The daemon found no `codex`, or one that does not work |
+| `other-codex-home` | We see the session running, and the daemon looks in another home |
 | `old-bridge` | The daemon predates this ADR |
 | `gone` | Nobody has the thread open |
 | `unknown` | The locks could not be read |
 
 The middle three are faults, each with its own remedy. `subscribe` and `watch` refuse on
-them, and on `gone`. `doctor` still works without a daemon, and then reports what it sees
-itself.
+them, and on `gone`. The `SessionStart` hook has nobody to refuse, so it logs a fault to
+`harness.log`. `doctor` still works without a daemon, and then reports what it sees itself.
 
 ### 5. The wake is the same text, with no envelope and one more line
 
@@ -142,9 +154,10 @@ line is there because nothing else tells the model that the user did not.
 
 `install-hooks --codex` adds our two hooks to `$CODEX_HOME/hooks.json`, through the same
 merge as `settings.json`. Codex records the user's approval of a hook under its
-**position** in the file. So ours go after the ones already there, and a re-install puts
-them back where they were. Measured on 0.166.0: after installing over another tool's
-approved hook, Codex asked about our two and not about that one.
+**position** in the file, with a hash. So ours go after the ones already there, and a
+re-install puts them back where they were. Measured on 0.166.0: after installing over
+another tool's approved hook, Codex asked about our two and not about that one. Changing
+only the path in one of ours made it ask about that one again.
 
 Codex skips a new hook until the user approves it, so the command says so.
 
@@ -165,10 +178,15 @@ Codex skips a new hook until the user approves it, so the command says so.
     observation, 0.166.0). A pane that was killed also left its thread open, and a
     message to it ran (0.177.3).
   - After `/clear`, the old thread was still open (0.166.0). Its watches still wake it.
-- A process that dies between the lock check and the queueing leaves one stale message
-  for the next resume.
+- A session that ends with wakes still queued runs them all when it is next resumed, up to
+  Codex's limit of 100. A burst of mail just before a `kill -9` is the bad case (inferred).
+- A daemon that uses another `CODEX_HOME` than a session sees that session as ended. It
+  sends no wakes, and the sweep suspends its watches. `status` and `doctor` run by the
+  session say `other-codex-home`; the daemon's log can only say the session is not open in
+  its own home.
 - The bridge now depends on a Codex internal, the lock file's path. If Codex moves the
-  directory, every session reads `unknown`, and wakes are still sent. If it keeps the
+  directory, every session reads `unknown`: wakes are still sent, and watches of killed
+  sessions are never reaped. If it keeps the
   directory and stops using it, sessions read `gone`, and `subscribe` refuses.
 
 ### Not tested
@@ -177,8 +195,13 @@ Codex skips a new hook until the user approves it, so the command says so.
   (`-c 'tui.terminal_title=…' --yolo -- <prompt>`), in a terminal, with an isolated home.
 - A real model. Every turn came from the fake provider, so whether a model acts on the
   wake was not seen.
-- Linux with a real Codex. The `/proc/locks` reading has tests, and CI runs them.
+- Linux with a real Codex. The `/proc/locks` reading has tests, and CI runs them. CI does
+  not run on macOS, so the `F_GETLK` reading is tested only on a developer's machine.
+- An npm install of Codex. That its `codex` needs `node` is from general knowledge; the
+  test uses a stand-in script.
 - `codex exec`, Codex subagent threads, and `--remote`.
+- Whether processes other than shell commands, such as MCP servers, get `CODEX_THREAD_ID`.
+  One that lacks it, in a Codex started by Claude Code, would act as the Claude session.
 
 ## Alternatives considered
 
@@ -192,5 +215,6 @@ Codex skips a new hook until the user approves it, so the command says so.
   the Claude Code ids version 4. Nothing promises either.
 - **Queue without checking the lock.** Exit 0 would be logged as a delivered wake for a
   session that ended yesterday.
+- **Wait for `codex` inside the publish.** The first version did. See decision 1.
 - **Merge wakes while a session is busy.** The bridge cannot see whether a queued message
   has been consumed, and earlier merging lost wakes (ADR-0008).

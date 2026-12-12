@@ -18,6 +18,8 @@ use std::time::Duration;
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, ChildStderr};
 
 use mailbox_harness::home::ENV_CODEX_HOME;
 use mailbox_protocol::CodexThreadId;
@@ -27,12 +29,17 @@ use crate::reminder::Reminder;
 /// Names the `codex` binary outright. Nothing else is tried when it is set.
 pub const ENV_CODEX_BIN: &str = "MAILBOX_CODEX_BIN";
 
-/// How long one `codex queue` may take. It took 0.04 s when measured. The publish that
-/// caused the wake waits for it, so this bounds how long a stuck one holds that up.
+/// How long one `codex queue` may take. It took 0.04 s when measured. Later wakes wait
+/// behind it ([`crate::codex_wakes`]), so this bounds how long a stuck one holds them up.
 const QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How much of a failed command's stderr goes in the error.
-const MAX_STDERR_CHARS: usize = 500;
+/// How long [`CodexCli::check`] may take. Below the CLI's own wait for the answer.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How much of a failed command's stderr goes in the error, and how long to wait for the
+/// rest of it once the command has exited.
+const MAX_STDERR_BYTES: usize = 500;
+const STDERR_GRACE: Duration = Duration::from_millis(200);
 
 /// Added to every Codex wake. Codex shows a queued message as if the user had typed it
 /// and has no equivalent of Claude Code's "from another session" wrapper, so the text
@@ -87,47 +94,111 @@ impl CodexCli {
         thread: &CodexThreadId,
         reminder: &Reminder,
     ) -> Result<(), CodexQueueError> {
+        let text = message(reminder);
+        self.run(
+            &["queue", "--thread", thread.as_str(), "--message", &text],
+            self.timeout,
+        )
+        .await
+    }
+
+    /// Whether this `codex` runs and has a `queue` command, queueing nothing.
+    ///
+    /// An executable file is not enough to promise a wake. An npm install's `codex`
+    /// needs `node`, and an old one has no `queue`.
+    pub async fn check(&self) -> Result<(), CodexQueueError> {
+        self.run(&["queue", "--help"], CHECK_TIMEOUT).await
+    }
+
+    async fn run(&self, args: &[&str], timeout: Duration) -> Result<(), CodexQueueError> {
         let spawn_error = |source| CodexQueueError::Spawn {
             program: self.program.clone(),
             source,
         };
-        let child = tokio::process::Command::new(&self.program)
-            .args(["queue", "--thread", thread.as_str(), "--message"])
-            .arg(message(reminder))
+        let mut command = tokio::process::Command::new(&self.program);
+        command
+            .args(args)
             .env(ENV_CODEX_HOME, &self.home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            // An npm install's `codex` is a script that runs the real binary, so a
-            // timeout has to kill the group and not just the process we started.
             .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(spawn_error)?;
-        let group = child.id().and_then(|pid| i32::try_from(pid).ok());
+            .kill_on_drop(true);
+        if let Some(path) = path_with(&self.program, std::env::var_os("PATH")) {
+            command.env("PATH", path);
+        }
+        let mut child = command.spawn().map_err(spawn_error)?;
+        let mut group = GroupKill::of(&child);
+        let mut stderr = child.stderr.take().expect("stderr is piped");
 
-        match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
-            Ok(Ok(output)) if output.status.success() => Ok(()),
-            Ok(Ok(output)) => Err(CodexQueueError::Exit {
-                status: output.status,
-                stderr: String::from_utf8_lossy(&output.stderr)
-                    .trim()
-                    .chars()
-                    .take(MAX_STDERR_CHARS)
-                    .collect(),
-            }),
-            Ok(Err(source)) => Err(spawn_error(source)),
-            Err(_elapsed) => {
-                if let Some(group) = group {
-                    // Already gone is fine.
-                    let _ = killpg(Pid::from_raw(group), Signal::SIGKILL);
-                }
-                Err(CodexQueueError::Timeout {
-                    after: self.timeout,
-                })
+        let mut said = Vec::new();
+        let exited = tokio::time::timeout(timeout, async {
+            // Read while waiting, or a full pipe would block the child.
+            tokio::select! {
+                status = child.wait() => status,
+                () = keep_first(&mut stderr, &mut said) => child.wait().await,
             }
+        })
+        .await;
+        let status = match exited {
+            Ok(status) => status.map_err(spawn_error)?,
+            Err(_elapsed) => return Err(CodexQueueError::Timeout { after: timeout }),
+        };
+        group.disarm();
+        if status.success() {
+            return Ok(());
+        }
+        // Bounded, because something the command left running can hold the pipe open.
+        let _ = tokio::time::timeout(STDERR_GRACE, keep_first(&mut stderr, &mut said)).await;
+        Err(CodexQueueError::Exit {
+            status,
+            stderr: String::from_utf8_lossy(&said).trim().to_string(),
+        })
+    }
+}
+
+/// Read `from` to its end, keeping the first [`MAX_STDERR_BYTES`] in `kept`.
+async fn keep_first(from: &mut ChildStderr, kept: &mut Vec<u8>) {
+    let mut chunk = [0; 1024];
+    while let Ok(read @ 1..) = from.read(&mut chunk).await {
+        let room = MAX_STDERR_BYTES.saturating_sub(kept.len());
+        kept.extend_from_slice(&chunk[..read.min(room)]);
+    }
+}
+
+/// Kills a child's whole process group if it is dropped before the child is reaped, so
+/// neither a timeout nor a cancelled wake leaves anything running. An npm install's
+/// `codex` is a script that runs the real binary, and killing the script alone would
+/// leave that behind.
+struct GroupKill(Option<Pid>);
+
+impl GroupKill {
+    fn of(child: &Child) -> Self {
+        let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
+        Self(pid.map(Pid::from_raw))
+    }
+
+    /// Once the child is reaped its group id can be reused, so it must not be signalled.
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            // Already gone is fine.
+            let _ = killpg(group, Signal::SIGKILL);
         }
     }
+}
+
+/// `path` with `program`'s own directory first. npm and nvm put `node` beside `codex`,
+/// and the daemon's `PATH` often holds neither.
+fn path_with(program: &Path, path: Option<OsString>) -> Option<OsString> {
+    let path = path.unwrap_or_default();
+    let beside = program.parent().map(Path::to_path_buf);
+    std::env::join_paths(beside.into_iter().chain(std::env::split_paths(&path))).ok()
 }
 
 /// The text a Codex session receives. No `<cross-session-message>` envelope: that is a
@@ -177,11 +248,11 @@ fn is_executable(path: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::Instant;
 
-    fn thread() -> CodexThreadId {
+    pub(crate) fn thread() -> CodexThreadId {
         CodexThreadId::parse("01a2690f-d5c4-7953-abe8-3bb2fff475a0").unwrap()
     }
 
@@ -192,7 +263,7 @@ mod tests {
     }
 
     /// A `codex` that runs `script`, in a directory the script can write to as `$HERE`.
-    fn fake(dir: &Path, script: &str) -> CodexCli {
+    pub(crate) fn fake(dir: &Path, script: &str) -> CodexCli {
         let program = dir.join("codex");
         std::fs::write(
             &program,
@@ -255,35 +326,109 @@ mod tests {
         assert!(matches!(error, CodexQueueError::Spawn { .. }), "{error:?}");
     }
 
-    /// The publisher is waiting, so a stuck `codex` must be cut off, along with
-    /// anything it started: an npm-installed `codex` runs the real one as a child.
+    /// Hangs, with a child of its own, whose pid it writes to `$HERE/child`.
+    const HANG: &str =
+        r#"sleep 60 & echo $! > "$HERE/child.tmp"; mv "$HERE/child.tmp" "$HERE/child"; wait"#;
+
+    /// The pid [`HANG`] wrote, once it has.
+    async fn child_of_the_hang(dir: &Path) -> Pid {
+        let file = dir.join("child");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !file.exists() {
+            assert!(Instant::now() < deadline, "the fake codex never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Pid::from_raw(
+            std::fs::read_to_string(file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+        )
+    }
+
+    async fn assert_dies(child: Pid) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while nix::sys::signal::kill(child, None).is_ok() {
+            assert!(Instant::now() < deadline, "the child was left running");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// An npm-installed `codex` runs the real one as a child, so both must go.
     #[tokio::test]
     async fn a_stuck_codex_is_killed_with_its_children() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut cli = fake(
-            dir.path(),
-            r#"sleep 60 & echo $! > "$HERE/child.tmp"; mv "$HERE/child.tmp" "$HERE/child"; wait"#,
-        );
-        cli.timeout = Duration::from_millis(1500);
+        let mut cli = fake(dir.path(), HANG);
+        cli.timeout = Duration::from_secs(2);
 
-        let started = Instant::now();
-        let error = cli.queue(&thread(), &reminder()).await.unwrap_err();
+        let (thread, reminder) = (thread(), reminder());
+        let (queued, child) =
+            tokio::join!(cli.queue(&thread, &reminder), child_of_the_hang(dir.path()));
 
+        let error = queued.unwrap_err();
         assert!(
             matches!(error, CodexQueueError::Timeout { .. }),
             "{error:?}"
         );
-        assert!(started.elapsed() < Duration::from_secs(20));
-        let child: i32 = std::fs::read_to_string(dir.path().join("child"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while nix::sys::signal::kill(Pid::from_raw(child), None).is_ok() {
-            assert!(Instant::now() < deadline, "the child outlived the timeout");
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_dies(child).await;
+    }
+
+    /// The daemon shutting down drops the wake in progress.
+    #[tokio::test]
+    async fn a_cancelled_queue_leaves_nothing_running() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cli = fake(dir.path(), HANG);
+
+        let queueing = tokio::spawn(async move { cli.queue(&thread(), &reminder()).await });
+        let child = child_of_the_hang(dir.path()).await;
+        queueing.abort();
+
+        assert_dies(child).await;
+    }
+
+    /// The exit status is the answer. Something left holding stderr is not a failure.
+    #[tokio::test]
+    async fn a_helper_that_outlives_a_successful_queue_does_not_fail_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cli = fake(dir.path(), "sleep 8 &\nexit 0");
+
+        let started = Instant::now();
+        cli.queue(&thread(), &reminder()).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_stderr_neither_blocks_nor_is_kept() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cli = fake(
+            dir.path(),
+            "head -c 300000 /dev/zero | tr '\\0' x >&2; exit 1",
+        );
+
+        match cli.queue(&thread(), &reminder()).await.unwrap_err() {
+            CodexQueueError::Exit { stderr, .. } => assert_eq!(stderr.len(), MAX_STDERR_BYTES),
+            other => panic!("{other:?}"),
         }
+    }
+
+    /// An npm `codex` starts with `#!/usr/bin/env node`, and the daemon's `PATH` has no
+    /// `node`. The one it needs sits beside it.
+    #[tokio::test]
+    async fn a_codex_script_finds_the_interpreter_beside_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cli = fake(dir.path(), "");
+        let executable = |name: &str, text: &str| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, text).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        executable("codex", "#!/usr/bin/env agent-mailbox-test-node\n");
+        let error = cli.queue(&thread(), &reminder()).await.unwrap_err();
+        assert!(matches!(error, CodexQueueError::Exit { .. }), "{error:?}");
+
+        executable("agent-mailbox-test-node", "#!/bin/sh\nexit 0\n");
+        cli.queue(&thread(), &reminder()).await.unwrap();
     }
 
     fn locate_among(

@@ -36,9 +36,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mailbox::bus::Bus;
+use mailbox::codex_threads::CodexThreads;
 use mailbox::host::AdapterConfig;
 use mailbox::host::subprocess::AdapterSpec;
-use mailbox::liveness::LiveSessions;
+use mailbox::live_sessions::LiveSessions;
 use mailbox::storage::{Cursor, SessionId, Storage, StorageConfig, Watch, WatchId, WatchState};
 use mailbox::supervisor::{
     AdapterResolver, ResolveError, ResolvedAdapter, RestartPolicy, Supervisor, reconcile_startup,
@@ -1324,6 +1325,55 @@ async fn reconcile_startup_resumes_a_stopped_watch_of_a_running_session() {
         },
         "a Stopped watch whose session is alive is healed back to Running, not left contradictory"
     );
+
+    supervisor.shutdown().await.unwrap();
+}
+
+/// Not being able to tell is not the session having ended (ADR-0038). Nothing retries a
+/// watch that startup skips, so a running session whose liveness source was unreadable
+/// for that one moment would be deaf from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconcile_startup_resumes_a_watch_whose_sessions_are_unknown() {
+    let (_bus, storage, supervisor, _dir) = fresh(StubResolverFixture::interval(20)).await;
+    let codex = SessionId::new("codex-01a2690f-d5c4-7953-abe8-3bb2fff475a0");
+    let watch_id = storage
+        .upsert_watch(mailbox::storage::WatchSpec {
+            target: mailbox::storage::WatchTarget::GithubPr {
+                repo: "octocat/hello-world".to_string(),
+                pr: 5,
+            },
+            interval: Duration::from_secs(60),
+        })
+        .await
+        .unwrap();
+    storage.add_interest(watch_id, codex, 1_000).await.unwrap();
+
+    reconcile_startup(&storage, &supervisor, &LiveSessions::default())
+        .await
+        .unwrap();
+
+    poll_until("the watch resumed", || {
+        let s = supervisor.clone();
+        async move { s.running_pid(watch_id).await }
+    })
+    .await;
+
+    // The interest is decades stale, so only the sweep's refresh can save it.
+    let ttl = Duration::from_secs(60);
+    let swept = supervisor
+        .sweep(ttl, LiveSessions::default())
+        .await
+        .unwrap();
+    assert!(swept.is_empty(), "an unknown session is not reaped");
+
+    // A readable Codex home with nobody in it is proof. The refresh restarted the clock.
+    let ended = LiveSessions::new(None, CodexThreads::of_running([]));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let swept = supervisor
+        .sweep(Duration::from_millis(1), ended)
+        .await
+        .unwrap();
+    assert_eq!(swept, [watch_id]);
 
     supervisor.shutdown().await.unwrap();
 }

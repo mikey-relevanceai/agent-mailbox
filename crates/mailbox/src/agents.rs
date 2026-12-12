@@ -55,7 +55,7 @@ use mailbox_protocol::{
 
 use crate::bus::{Bus, BusError};
 use crate::clock::now_millis;
-use crate::liveness::LiveSessions;
+use crate::live_sessions::LiveSessions;
 use crate::storage::{SessionId, Storage, StorageError};
 
 /// The body key carrying the sender's session id. The receiver replies by
@@ -99,11 +99,12 @@ pub enum SendError {
     /// The target is a bare Codex thread id. Its inbox is under the prefixed id, and
     /// the target is never rewritten: the same UUID could be a Claude Code session's.
     #[error(
-        "agent {thread:?} has no registered inbox, so nothing was published. The Codex \
-         session with that thread id does: send to `{}`",
-        codex.as_str()
+        "agent {:?} has no registered inbox, so nothing was published. The Codex session \
+         with that thread id does: send to `{}`",
+        .0.as_str(),
+        SessionId::codex(.0).as_str()
     )]
-    CodexThread { thread: String, codex: SessionId },
+    CodexThread(CodexThreadId),
 
     /// The target's session id cannot form an inbox topic at all.
     #[error("cannot address that agent: {0}")]
@@ -124,7 +125,7 @@ pub struct AgentInbox {
     /// Its inbox topic.
     pub inbox: Topic,
     /// Whether a process is still running for this session
-    /// ([`crate::liveness`]).
+    /// ([`crate::live_sessions`]).
     ///
     /// It says the agent EXISTS, not that it is idle, healthy, or reachable — a
     /// live process may be mid-turn, and `mailbox doctor` is the command that
@@ -192,14 +193,10 @@ pub async fn send(
             to = to.as_str(),
             "rejected a send: target has no registered inbox"
         );
-        if let Ok(thread) = CodexThreadId::parse(to.as_str()) {
-            let codex = SessionId::codex(&thread);
-            if is_registered(storage, &codex).await? {
-                return Err(SendError::CodexThread {
-                    thread: to.as_str().to_string(),
-                    codex,
-                });
-            }
+        if let Ok(thread) = CodexThreadId::parse(to.as_str())
+            && is_registered(storage, &SessionId::codex(&thread)).await?
+        {
+            return Err(SendError::CodexThread(thread));
         }
         return Err(SendError::InboxNotRegistered {
             session: to.as_str().to_string(),

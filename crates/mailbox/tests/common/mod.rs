@@ -618,7 +618,7 @@ impl Drop for Daemon {
 
 /// A process that looks like Claude Code to the ONE liveness signal the bridge
 /// trusts: an entry in Claude Code's session registry whose pid is still running
-/// ([`mailbox::doctor::live_from`]).
+/// ([`mailbox::claude_registry::live_from`]).
 ///
 /// It used to be a symlink to `/bin/sh` named `claude`, carrying `--session-id` in
 /// its argv, because liveness was reconstructed by parsing `ps` output. Claude Code
@@ -684,7 +684,7 @@ impl FakeClaude {
     /// Whether the bridge would currently consider this session live.
     fn is_live(&self) -> bool {
         let registry = mailbox::claude_registry::ClaudeRegistry::read_dir(&self.sessions_dir);
-        mailbox::doctor::live_from(&registry)
+        mailbox::claude_registry::live_from(&registry)
             .is_some_and(|live| live.contains(&mailbox::storage::SessionId::new(&self.session)))
     }
 
@@ -699,7 +699,7 @@ impl FakeClaude {
             Duration::from_secs(10),
             || {
                 let registry = mailbox::claude_registry::ClaudeRegistry::read_dir(&sessions_dir);
-                mailbox::doctor::live_from(&registry)
+                mailbox::claude_registry::live_from(&registry)
                     .is_none_or(|live| !live.contains(&mailbox::storage::SessionId::new(&session)))
                     .then_some(())
             },

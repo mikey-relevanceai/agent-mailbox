@@ -262,9 +262,9 @@ The daemon logs its per-publish outcome at INFO:
 
 | Line | Means |
 |---|---|
-| `woke subscribers after publish` (`delivered` / `no_inbox` / `not_running` / `failed`) | how each subscriber fared |
+| `woke subscribers after publish` (`delivered` / `unproven` / `no_inbox` / `not_running` / `failed`) | how each subscriber fared. `unproven` is a Codex session that was sent a wake without knowing whether it is running. With a Codex subscriber the line comes when `codex` is done, not when the publish returns |
 | `a subscriber has no Claude Code inbox socket, so it cannot be woken` | that session lost its socket after subscribing |
-| `a subscriber's Codex session is not running, so it was not woken` | nobody has that thread open; the event is still durable |
+| `no process has a subscriber's Codex session open in the daemon's CODEX_HOME` | the session ended, or uses another Codex home (`mailbox status` there says which); the event is still durable |
 | `could not deliver a subscriber's wake` | the socket refused the frame, or `codex queue` failed (the line says how); the event is still durable |
 
 ## Checking how a wake renders
@@ -298,7 +298,9 @@ cost; the bridge does not rely on that.
 **Delivery is bounded.** The write carries a one-second deadline. It runs inside the
 publish request on a Tokio worker, and Claude Code caps accepted messages at 50 per
 session — so a session that stops draining its inbox is a real state, and an unbounded
-write would hang the publishing adapter and burn the worker thread.
+write would hang the publishing adapter and burn the worker thread. A Codex wake can take
+longer, so a publish does not wait for it at all
+([ADR-0038](adr/0038-codex-queue-is-the-codex-wake-wire.md)).
 
 **Being busy delays a wake, it does not destroy one.** A message queues at the
 receiver and is read between tool calls. This is why the old turn-boundary re-trigger
@@ -343,18 +345,20 @@ therefore ask the daemon about a Codex session. Three more verdicts are faults, 
 
 | Verdict | Meaning | Fix |
 |---|---|---|
-| `no-codex-binary` | The daemon found no `codex` in `MAILBOX_CODEX_BIN`, on its `PATH`, or in `/opt/homebrew/bin`, `/usr/local/bin` or `~/.local/bin` | Set `MAILBOX_CODEX_BIN` for the daemon |
-| `other-codex-home` | The session is running and the daemon cannot see it | Start the daemon with the session's `CODEX_HOME` |
+| `no-usable-codex` | The daemon found no `codex` in `MAILBOX_CODEX_BIN`, on its `PATH`, or in `/opt/homebrew/bin`, `/usr/local/bin` or `~/.local/bin`. Or it found one that does not run, or has no `queue` command. Its log says which | Set `MAILBOX_CODEX_BIN` for the daemon |
+| `other-codex-home` | The session is running, in a Codex home the daemon does not look in | Start the daemon with the session's `CODEX_HOME` |
 | `old-bridge` | The running daemon is older than this feature | Restart it |
 
 They also refuse a `gone` Codex session. `codex queue` exits 0 for a session that has
 ended, so the daemon sends nothing unless the lock is held (or could not be read).
 
-**Check the lock without taking it.** Codex refuses to open a thread whose lock is
-taken, so a check that used `flock` could stop a session from starting.
+**Check the lock without taking it.** Codex refuses to open a thread whose lock is held,
+so a check that used `flock` could stop a session from starting.
 
 Things that will surprise you:
 
+- An idle session can take up to about 10 seconds to start its turn (0.7 to 9.5 s over 8
+  sends on 0.166.0).
 - A session opened or resumed with no prompt cannot be messaged until its first turn.
   Codex runs `SessionStart` then.
 - A thread can outlive its pane, and a wake then runs a turn nobody sees. Plain `codex`

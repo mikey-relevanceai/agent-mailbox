@@ -15,7 +15,7 @@
 //! ```
 //!
 //! That is the lookup the wake path needs: **session id → inbox socket**. It also
-//! publishes, first-hand, what [`crate::doctor::live_from`] reconstructs
+//! publishes, first-hand, what [`live_from`] reconstructs
 //! by scraping `ps` for `--session-id` / `--resume`.
 //!
 //! # This file is not evidence of liveness
@@ -41,7 +41,7 @@
 //! the ordinary case and means "use the fallback channel", never "something is
 //! broken".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -280,6 +280,46 @@ pub fn sessions_dir_from_env() -> Result<PathBuf, RegistryError> {
     }
     let home = std::env::var_os("HOME").ok_or(RegistryError::NoDirectory)?;
     Ok(PathBuf::from(home).join(CLAUDE_DIR).join(SESSIONS_SUBDIR))
+}
+
+/// Which of `registry`'s sessions have a live Claude Code process.
+///
+/// **The registry is not liveness** — an entry outlives the process that wrote it (this
+/// machine held nineteen, spanning five days) — so every entry is confirmed against the
+/// process table before it counts.
+///
+/// Best-effort by design: a session whose Claude Code is too old to register itself is
+/// invisible here and will be treated as gone. That is the accepted cost of the 2.1.226+
+/// floor ADR-0021 sets.
+///
+/// `None` means **we could not tell**, not "none are". An unreadable sessions directory
+/// yields an empty registry, and returning that as an authoritative empty set is how a
+/// startup reconcile stops every watch and a TTL sweep reaps live agents' interests
+/// (ADR-0009, relearned the hard way). Callers that act destructively on "nothing is
+/// live" must get `None` and skip.
+pub fn live_from(registry: &ClaudeRegistry) -> Option<BTreeSet<SessionId>> {
+    if !registry.is_readable() {
+        return None;
+    }
+    Some(
+        registry
+            .sessions()
+            .filter(|s| pid_is_alive(s.pid))
+            .map(|s| s.session_id.clone())
+            .collect(),
+    )
+}
+
+/// Whether `pid` names a running process we can see.
+///
+/// `kill(pid, 0)` performs the existence and permission checks without sending a
+/// signal. `EPERM` means the process exists but belongs to someone else — which cannot
+/// be one of our own sessions, so it counts as not ours rather than as alive.
+fn pid_is_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
 }
 
 #[cfg(test)]

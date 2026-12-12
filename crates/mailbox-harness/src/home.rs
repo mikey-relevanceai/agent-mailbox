@@ -25,9 +25,23 @@ pub const ENV_CODEX_HOME: &str = "CODEX_HOME";
 /// Codex's config directory under a home, when [`ENV_CODEX_HOME`] is unset.
 pub const CODEX_DIR: &str = ".codex";
 
-/// Codex's config directory, or `None` when there is no home to find it under.
-pub fn codex_home() -> Option<PathBuf> {
-    env_path(ENV_CODEX_HOME).or_else(|| Some(harness_home()?.join(CODEX_DIR)))
+/// The Codex home the setup commands write to, or `None` when there is no home to find
+/// it under. Like every default here it follows [`ENV_HOME`], so a sandboxed install
+/// stays in the sandbox.
+pub fn codex_home_to_install_into() -> Option<PathBuf> {
+    codex_home_under(env_path(ENV_CODEX_HOME), harness_home())
+}
+
+/// The Codex home whose sessions this process can see and wake.
+///
+/// Codex's own rule, so [`ENV_HOME`] has no say: Codex does not read it, and a running
+/// session is wherever Codex put it.
+pub fn codex_home_in_use() -> Option<PathBuf> {
+    codex_home_under(env_path(ENV_CODEX_HOME), env_path("HOME"))
+}
+
+fn codex_home_under(codex_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    codex_home.or_else(|| Some(home?.join(CODEX_DIR)))
 }
 
 /// The home the default Claude Code paths resolve under, or `None` when neither
@@ -82,6 +96,17 @@ mod tests {
     fn an_unset_or_empty_home_is_no_home() {
         assert_eq!(usable_home(None), None);
         assert_eq!(home_of(""), None);
+    }
+
+    #[test]
+    fn codex_lives_in_its_own_variable_or_else_under_the_home() {
+        let path = |p: &str| Some(PathBuf::from(p));
+        assert_eq!(codex_home_under(path("/c"), path("/home/u")), path("/c"));
+        assert_eq!(
+            codex_home_under(None, path("/home/u")),
+            path("/home/u/.codex")
+        );
+        assert_eq!(codex_home_under(None, None), None);
     }
 
     /// A RELATIVE home would resolve `<home>/.claude/settings.json` against the CWD:

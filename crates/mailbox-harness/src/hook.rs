@@ -1,15 +1,14 @@
-//! Parsing the hook payload Claude Code delivers on stdin.
+//! Parsing the hook payload Claude Code or Codex delivers on stdin.
 //!
 //! Every hook receives its event as a single JSON object on stdin. We parse it
 //! into a typed [`HookInput`] at the edge (parse, don't validate) so the rest of
-//! the harness works with a guaranteed-present `session_id` rather than poking at
+//! the harness works with a guaranteed-present session id rather than poking at
 //! a `serde_json::Value`. Fields beyond the ones we use (`cwd`,
 //! `transcript_path`, event-specific extras) are ignored — we deliberately do not
 //! model the whole surface, only what the arm/cleanup logic needs.
 
 use std::io::Read;
 
-use mailbox_protocol::SessionId;
 use serde::Deserialize;
 
 /// Hard cap on the hook stdin payload we will buffer (1 MiB). A Claude Code hook
@@ -58,17 +57,20 @@ pub enum HookError {
     Read(#[source] std::io::Error),
 }
 
-/// The slice of a Claude Code hook payload the harness needs.
+/// The slice of a Claude Code or Codex hook payload the harness needs.
 ///
 /// `session_id` is required (a hook with no session cannot be armed or cleaned
-/// up) and parses straight into a branded [`SessionId`] (parse, don't validate),
-/// so it flows end-to-end without being re-minted. `hook_event_name` is captured
-/// only for logging so a line can say which event fired.
+/// up). `hook_event_name` is captured only for logging so a line can say which event
+/// fired.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct HookInput {
-    /// The session this hook fired for — the identity used everywhere downstream
-    /// (settled decision: identity comes from the hook, card 11).
-    pub session_id: SessionId,
+    /// The session this hook fired for (settled decision: identity comes from the hook,
+    /// card 11).
+    ///
+    /// Not a `SessionId`: both harnesses send a bare UUID, the payload does not say whose
+    /// it is, and the bus names the two differently (ADR-0038). The caller knows.
+    #[serde(rename = "session_id")]
+    pub raw_session_id: String,
     /// The event name (`SessionStart`, `Stop`, `SessionEnd`, …), if provided.
     #[serde(default)]
     pub hook_event_name: Option<String>,
@@ -78,7 +80,7 @@ impl HookInput {
     /// Parse a hook payload from its raw JSON, rejecting an empty session id.
     pub fn parse(json: &str) -> Result<Self, HookError> {
         let input: HookInput = serde_json::from_str(json)?;
-        if input.session_id.as_str().trim().is_empty() {
+        if input.raw_session_id.trim().is_empty() {
             return Err(HookError::EmptySessionId);
         }
         Ok(input)
@@ -112,14 +114,14 @@ mod tests {
             r#"{"session_id":"abc123","cwd":"/x","hook_event_name":"Stop","transcript_path":"/t"}"#,
         )
         .unwrap();
-        assert_eq!(input.session_id.as_str(), "abc123");
+        assert_eq!(input.raw_session_id.as_str(), "abc123");
         assert_eq!(input.hook_event_name.as_deref(), Some("Stop"));
     }
 
     #[test]
     fn tolerates_missing_optional_event_name() {
         let input = HookInput::parse(r#"{"session_id":"s1"}"#).unwrap();
-        assert_eq!(input.session_id.as_str(), "s1");
+        assert_eq!(input.raw_session_id.as_str(), "s1");
         assert_eq!(input.hook_event_name, None);
     }
 
@@ -154,7 +156,7 @@ mod tests {
     #[test]
     fn reads_from_a_reader() {
         let input = HookInput::from_reader(r#"{"session_id":"reader-s"}"#.as_bytes()).unwrap();
-        assert_eq!(input.session_id.as_str(), "reader-s");
+        assert_eq!(input.raw_session_id.as_str(), "reader-s");
     }
 
     #[test]
