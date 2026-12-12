@@ -1,11 +1,10 @@
 ---
 name: agent-mailbox
 description: >-
-  Wake this idle Claude Code agent when the world changes — a watched GitHub PR
-  is merged, gains a merge conflict, a review, or a CI failure (or, with
-  `--push`, a push); someone newly
-  asks a watched GitHub user to review a PR; a watched Slack channel or thread
-  gets a new message; someone @mentions or DMs the Slack bot — or message a PEER AGENT
+  Wake this idle Claude Code or Codex agent when the world changes — a watched
+  GitHub PR is merged, gains a merge conflict, a review, or a CI failure (or, with
+  `--push`, a push); someone newly asks a watched GitHub user to review a PR; a
+  watched Slack channel or thread gets a new message; someone @mentions or DMs the Slack bot — or message a PEER AGENT
   directly and wake it in its own session (`mailbox agents` to find it, `mailbox
   send` to poke it). Replaces the older agent-ipc / agent-ipc-github skills. Use
   when the agent should go idle (or do other work) and be nudged to react to an
@@ -23,11 +22,10 @@ read the two hard rules below.
 
 ## Two hard rules (this is the whole point)
 
-1. **NEVER re-arm.** Do not run any arm/listen command after a wake. There is
-   nothing to arm: Claude Code gives your session an inbox, and the bridge writes to
-   it when mail lands. **Just ending your turn is the correct, complete action.** If
-   you catch yourself about to "re-arm listening," stop — there was never anything
-   armed, and nothing decays.
+1. **NEVER re-arm.** Do not run any arm/listen command after a wake. There is nothing to
+   arm: the bridge starts a turn in your session when mail lands. **Just ending your
+   turn is the correct, complete action.** If you catch yourself about to "re-arm
+   listening," stop — there was never anything armed, and nothing decays.
 2. **NEVER spawn a background poller.** Do not run `gh-watch.sh`, and do not
    background a `while true; gh …; sleep` loop or anything like it. To watch a
    PR, declare a `watch` — the bridge daemon owns and supervises the poller (one
@@ -39,10 +37,14 @@ zombie pollers and lost wakes.
 ## Your session identity is automatic
 
 `mailbox` knows which session you are, from the `$CLAUDE_CODE_SESSION_ID` that Claude
-Code sets for every command you run. There is **no `--session` flag** — just run the
-commands below. `mailbox status` shows who you are and whether anything can wake you
-(and works even if the bridge is down, though those two lines are all it can tell you
-then).
+Code sets for every command you run, or the `$CODEX_THREAD_ID` that Codex sets. There is
+**no `--session` flag** — just run the commands below. `mailbox status` shows who you
+are and whether anything can wake you (and works even if the bridge is down, though
+those two lines are all it can tell you then).
+
+If a command is refused because **both** variables are set, one agent was started from
+inside the other. Drop the one that is not yours, as the message says. If you are Codex:
+`env -u CLAUDE_CODE_SESSION_ID mailbox …`.
 
 Four commands do not need an identity and so tolerate its absence: `mailbox agents`
 (it only marks which row is you), `mailbox send` (it only stamps a reply address),
@@ -54,8 +56,8 @@ is what lets a human run them from a plain terminal — see
 ## Prerequisites (assume already set up; do not do these yourself)
 
 - `mailbox serve` is running (the bridge daemon).
-- The Claude Code hooks are installed (`mailbox harness install-hooks`), so
-  arming and cleanup are automatic.
+- The hooks are installed (`mailbox harness install-hooks`, with `--codex` for Codex), so
+  registration and cleanup are automatic.
 
 If `mailbox` commands fail with `bridge not running; start it with 'mailbox
 serve'`, tell the user — do not try to start a daemon or poll yourself.
@@ -250,6 +252,9 @@ agent.983eae5f-0b09 — 1 unread
 Run `mailbox read` to read them.
 ```
 
+In **Codex** there is no tag around it. The same text arrives looking like a message your
+user typed, and ends with a line saying they did not.
+
 A single event fits on the first line, with its link under it:
 
 ```text
@@ -304,18 +309,20 @@ Two things the wake deliberately does NOT tell you:
 
 **Every wake is real mail.** You will only ever be woken with an `[agent-mailbox]`
 message — there is no "keeping you alive" nudge to ignore. When you wake, there is
-something to `mailbox read`. (Behind the scenes the bridge writes to your inbox the
+something to `mailbox read`, except in Codex after a busy spell (next paragraph). (Behind the scenes the bridge writes to your inbox the
 moment mail arrives, and nothing at all otherwise — so an idle session costs nothing
 and never sees a spurious wake.)
 
 **Mail that arrives while you are BUSY is not lost.** It queues and reaches you
-between tool calls, or at the end of the turn. Either way you just `mailbox read` as
+between tool calls, or at the end of the turn. In Codex each wake that queued becomes its
+own turn, so you may be woken again for mail you have just read: if `mailbox read`
+returns nothing, end your turn. Either way you just `mailbox read` as
 usual. You never re-arm, and you never need to poll "just in case" — if there is mail,
 you will be told.
 
-**If `subscribe` or `watch` REFUSES**, saying this session has no Claude Code inbox
-socket, believe it: nothing can wake you, and no amount of retrying or re-arming will
-change that. Tell your human, and suggest restarting the session. Do NOT fall back to
+**If `subscribe` or `watch` REFUSES**, saying nothing can wake this session, believe it:
+no amount of retrying or re-arming will change that. Tell your human, and pass on the fix
+the message names. Do NOT fall back to
 polling — that is the exact habit this skill exists to remove, and durable mail is
 still readable with `mailbox read` in the meantime.
 
@@ -336,11 +343,11 @@ counts. It does not consume events.
 
 The two top lines answer different questions, and the first is the load-bearing one:
 
-- **`wake: reachable`** — Claude Code bound this session an inbox socket; mail can
-  reach you while you are idle. `wake: no-inbox` means nothing can, and you should act
-  exactly as for a refusal above. `unregistered` (not a Claude Code session, as far as
-  Claude Code knows) and `unknown` (its session registry could not be read) are neither
-  a fault nor a promise.
+- **`wake: reachable`** — mail can reach you while you are idle. `wake: no-inbox` (or,
+  in Codex, `no-usable-codex`, `other-codex-home` or `old-bridge`) means nothing can,
+  and you should act exactly as for a refusal above. `unregistered` (not a Claude Code
+  session, as far as Claude Code knows) and `unknown` (its state could not be read, or
+  the bridge did not answer for a Codex session) are neither a fault nor a promise.
 - **`inbox topic: agent.<id> (registered)`** — peers can `send` to you. This is about
   the bus, not about being woken: a `registered` inbox topic on a `no-inbox` session
   means mail will pile up unread with nothing to announce it.
@@ -368,8 +375,9 @@ that makes a watch stay gone after a resume.
 
 ## Messaging another agent (peer-to-peer)
 
-You can poke another Claude Code agent running on this machine, and it will wake
-up in **its own session** — no human, no session switching.
+You can poke another Claude Code or Codex agent running on this machine, and it will wake
+up in **its own session** — no human, no session switching. A Codex agent's id on the
+mailbox is `codex-<thread id>`; `mailbox agents` shows it.
 
 Every session automatically has an inbox (`agent.<session-id>`); the hooks
 register it. You do **not** set this up, and neither does the peer.
@@ -415,7 +423,7 @@ Notes that matter:
 - **`send` to an unregistered agent FAILS** (non-zero, naming the target). That is
   correct: such a message could never be delivered. Run `mailbox agents` to see who
   is actually addressable — do not retry or work around it.
-- **Liveness in `mailbox agents`**: `running` means a Claude Code process still owns
+- **Liveness in `mailbox agents`**: `running` means a process still owns
   that session, so a send has someone to reach. It does NOT mean idle, healthy, or
   reachable — a running peer may be mid-turn, and only `mailbox doctor` proves a peer
   can actually be woken. `not running` means nobody is executing that session; your

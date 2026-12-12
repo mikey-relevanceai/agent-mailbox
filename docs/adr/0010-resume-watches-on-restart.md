@@ -4,6 +4,8 @@
   [ADR-0017](0017-daemon-bumps-the-sentinel.md).** The decision (resume a watch iff
   an interested session is still alive) is in force. The `waiter_alive` pidfile
   probe it names is not: that file no longer exists.
+  [ADR-0038](0038-codex-queue-is-the-codex-wake-wire.md) widens the rule: a session whose
+  liveness cannot be read is treated as alive here, so its watch is resumed.
 - Date: 2026-07-17
 - Amends: design/01 rule 6 (bridge restart), whose deferred session-liveness probe
   this supplies from [ADR-0009](0009-interest-liveness-from-the-waiter-pidfile.md).

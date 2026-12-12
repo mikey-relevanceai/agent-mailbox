@@ -210,11 +210,13 @@ Older Homebrew versions name the job `homebrew.mxcl.mailbox` (plist) or
 your Homebrew uses.
 
 **The service gets its environment from Homebrew, not your shell.** It has your
-`HOME` and the `PATH` above, and nothing else you exported. Two kinds of variable
+`HOME` and the `PATH` above, and nothing else you exported. Three kinds of variable
 matter if you set them in your shell:
 
 - `CLAUDE_CONFIG_DIR` or `MAILBOX_CLAUDE_SESSIONS_DIR`. Without it the daemon looks
   in the wrong sessions directory and wakes nobody (see the README's setup table).
+- `CODEX_HOME` or `MAILBOX_CODEX_BIN`, for Codex sessions. Without them the daemon looks
+  in `~/.codex` and in the usual places for `codex`.
 - `AGENT_MAILBOX_HOME` or `AGENT_MAILBOX_DB`. Without it the daemon serves a
   different socket from the one your shell's clients dial, so every client reports
   the bridge down while the service runs.
@@ -325,6 +327,34 @@ prompt in front of an agent that acts without asking. Read
 [docs/01-wake.md](01-wake.md#receiving-on-a---dangerously-skip-permissions-session)
 before running it, and prefer a per-session `--settings` file over your user settings
 so it applies to the fleet that subscribes rather than every session you start.
+
+### Codex sessions: the same two commands, with `--codex`
+
+```bash
+mailbox harness install-skills --codex   # skill  -> ~/.agents/skills
+mailbox harness install-hooks --codex    # hooks  -> $CODEX_HOME/hooks.json (~/.codex when unset)
+```
+
+On a Homebrew install, pass the same `--mailbox-bin` as for Claude Code.
+
+**Then approve the hooks once.** The next time Codex starts it says `Hooks need review`.
+Review them and trust the two `mailbox harness …` ones. Codex skips them until you do,
+and until then the session cannot be messaged. Changing the hook, for example with another
+`--mailbox-bin`, makes Codex ask again.
+
+Hooks that other tools put in `hooks.json` keep their place, so Codex does not ask about
+those again. The previous file is kept as `hooks.json.bak`.
+
+Then check it, from a command inside a Codex session that has taken a turn:
+`mailbox status` should say `wake: reachable`. [01-wake](01-wake.md#codex-sessions) lists
+the other verdicts and what to do about each. Two needs of the daemon's are easy to miss:
+
+- It has to find a `codex` that runs. If yours is somewhere unusual, such as a Node version manager's
+  directory, set `MAILBOX_CODEX_BIN` for the daemon.
+- It has to use the same `CODEX_HOME` as your sessions, if you set one.
+
+The [service section](#run-the-daemon-as-a-service) says how to give a brew service a
+variable.
 
 ### 2a. Wire the Claude Code hooks
 
@@ -1059,8 +1089,8 @@ unread:
     only a restart fixes it; the line carries the same remedy `doctor` prints.
   - `unregistered` — Claude Code has no record of this session (a non-Claude harness
     looks like this, and so does a Claude Code too old to register itself). Not a fault.
-  - `unknown` — the session registry could not be read, which is not evidence either
-    way. Never reported as a fault, for [ADR-0009](adr/0009-interest-liveness-from-the-waiter-pidfile.md)'s
+  - `unknown` — the session registry could not be read, or the bridge did not answer for a
+    Codex session, which is not evidence either way. Never reported as a fault, for [ADR-0009](adr/0009-interest-liveness-from-the-waiter-pidfile.md)'s
     reason.
 - **inbox topic** — this session's peer-messaging address, plus whether that address is
   `registered` (the `SessionStart` hook does that). If it says `NOT registered`, peers
@@ -1204,6 +1234,9 @@ no-inbox   983eae5f-0b09-410e-a457-c9633b6f1a8a  agent-mailbox-30
 - Three verdicts. `reachable` (live process, bound socket). `no-inbox` (live process,
   **no** socket — **the fault**; nothing can wake it, and only restarting the session
   can fix it). `gone` (no live process — normal, and not a fault).
+- Codex sessions are listed too, as `codex-<thread id>`, with
+  [three faults of their own](01-wake.md#codex-sessions). For those, `doctor` asks the
+  daemon if one is running.
 - **A session can measure itself.** The probe this replaced could not: running it *was*
   a turn, so the caller was busy for the whole measurement and could only ever report
   itself as unmeasured. A read has no such blind spot.

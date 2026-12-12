@@ -70,6 +70,8 @@ use mailbox_protocol::{
 };
 
 use mailbox::bus::Bus;
+use mailbox::codex_wakes::CodexWakes;
+use mailbox::live_sessions::LiveSessions;
 use mailbox::resolver::DefaultResolver;
 use mailbox::storage::{
     HistoryScope, SessionId, Storage, StorageConfig, SubscribeKind, WatchFilters, history_cutoff,
@@ -104,16 +106,23 @@ const DEFAULT_MAX_CONNECTIONS: usize = 128;
 /// tight-loop the accept path at 100% CPU.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
-/// How long shutdown waits for in-flight connection tasks to finish (so a
-/// committed publish gets its ack out) before dropping the runtime.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long shutdown waits, in all, for adapters to stop, for in-flight connection tasks
+/// to finish (so a committed publish gets its ack out) and for `codex` to take the wakes
+/// in progress, before dropping the runtime.
+///
+/// Below the 5 s after which launchd kills the daemon (`exit timeout` in `launchctl
+/// print`, macOS 26). Killed, it could not take a hung `codex` down with it.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
+
+/// The part of [`SHUTDOWN_GRACE`] that a stuck adapter cannot use up.
+const DRAIN_RESERVE: Duration = Duration::from_millis(500);
 
 /// How often the TTL sweeper runs, suspending interests whose session hard-died
 /// without a `SessionEnd`/`unwatch` (design/01 reconcile row).
 const DEFAULT_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Interests older than this are swept. The sweeper refreshes the last-seen of
-/// every session that still has a live Claude Code process (ADR-0017), so an
+/// every session that is still running, or may be (ADR-0017, ADR-0038), so an
 /// interest only ages out once its agent has been gone for the whole TTL — i.e.
 /// once the session has genuinely died without a `SessionEnd`. Generous by
 /// design: it doubles as the grace period for a momentarily unreadable process
@@ -196,7 +205,10 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
         );
         PathBuf::new()
     });
-    let bus = Bus::with_waker(storage.clone(), Waker::new(&sessions_dir));
+    let codex_home = mailbox_harness::home::codex_home_in_use();
+    let codex_wakes = CodexWakes::new(storage.clone(), codex_home.clone());
+    let waker = Waker::new(&sessions_dir, codex_wakes.clone());
+    let bus = Bus::with_waker(storage.clone(), waker);
 
     // 4. Build the watch supervisor with the default resolver: a `stub` watch
     //    spawns the reference adapter (card 09) and a `github-pr` watch spawns the
@@ -211,21 +223,14 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
     );
 
     // 5. Reconcile the previous daemon's watches: resume the ones a live session
-    //    still wants (proved by its Claude Code process — ADR-0017's probe), stop
+    //    still wants (proved by its process — ADR-0017, ADR-0038), stop
     //    the rest. Must run AFTER the supervisor exists, since resuming spawns
     //    through it. An idle session takes zero turns and can never re-`watch`, so a
     //    watch not resumed here stays dead for that session's life.
     //
-    //    An unreadable process table means we cannot prove ANY session alive. Doing
-    //    the reconcile anyway would stop every watch on a `ps` hiccup, so we skip it
-    //    loudly instead and let the first successful sweep reconcile.
-    match mailbox::doctor::live_claude_sessions() {
-        Some(live) => reconcile_startup(&storage, &supervisor, &live).await?,
-        None => warn!(
-            "could not read the process table, so no watch could be proven wanted; \
-             skipped the startup reconcile (the periodic sweep will reconcile instead)"
-        ),
-    }
+    //    An unreadable session source proves nothing about its sessions, so a watch
+    //    held only by those is resumed too.
+    reconcile_startup(&storage, &supervisor, &LiveSessions::read()).await?;
 
     // 6. We hold the lock, so any leftover socket node is provably stale.
     let socket_path = config.socket_path();
@@ -240,13 +245,14 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
         // Where wakes land. Worth a line: it is the one path a "why didn't my agent
         // wake?" investigation has to check agrees with what `watchPaths` registered.
         sessions_dir = %sessions_dir.display(),
+        codex_home = ?codex_home,
         max_connections = limits.max_connections,
         "bridge serving (single writer + waker + supervisor); Ctrl-C or SIGTERM to stop"
     );
 
     // 7. Periodically sweep stale interests so a hard-killed session's watch is
     //    reconciled and its adapter stopped when its interest hits zero. The
-    //    sweep reads the process table for liveness first, so a live-but-silent
+    //    sweep reads session liveness first, so a live-but-silent
     //    session is never swept out from under itself (ADR-0017).
     let sweeper = spawn_sweeper(supervisor.clone(), storage.clone());
 
@@ -262,11 +268,19 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
     // 9. Stop the sweeper and tear down every adapter so none outlives the bridge,
     //    then drain in-flight tasks (bounded) and clean up the socket. The lock
     //    releases on drop.
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+    let grace = || deadline.saturating_duration_since(tokio::time::Instant::now());
     sweeper.abort();
-    if let Err(err) = supervisor.shutdown().await {
-        warn!(error = %err, "supervisor shutdown reported an error");
+    let for_adapters = grace().saturating_sub(DRAIN_RESERVE);
+    match tokio::time::timeout(for_adapters, supervisor.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!(error = %err, "supervisor shutdown reported an error"),
+        // Dropping the runtime kills them.
+        Err(_elapsed) => warn!("shutdown grace elapsed with adapters still stopping"),
     }
-    drain_connections(&connections, limits.max_connections).await;
+    drain_connections(&connections, limits.max_connections, grace()).await;
+    // Last, when nothing should publish any more.
+    codex_wakes.drain(grace()).await;
     if let Err(err) = std::fs::remove_file(&socket_path)
         && err.kind() != io::ErrorKind::NotFound
     {
@@ -282,8 +296,7 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
 /// swept out from under it.
 ///
 /// Each pass also forgets suspended state older than the retention window
-/// (ADR-0026). That needs no process table — a suspended row has no adapter and no
-/// liveness to check — so it runs even when the sweep proper is skipped.
+/// (ADR-0026). A suspended row has no adapter and no liveness to check.
 ///
 /// The interval must stay well below the TTL: the sweep is also the liveness
 /// refresh, so a session needs several probes inside one TTL window for a single
@@ -310,15 +323,7 @@ fn spawn_sweeper(supervisor: Supervisor, storage: Storage) -> tokio::task::JoinH
                     "could not expire suspended sessions"
                 );
             }
-            // ONE `ps` per sweep, not one per interested session. An unreadable
-            // process table would look like "every session is dead", so it skips the
-            // sweep entirely rather than reap live agents' watches on a hiccup — the
-            // TTL is generous enough to absorb several missed sweeps.
-            let Some(live) = mailbox::doctor::live_claude_sessions() else {
-                warn!("could not read the process table; skipped this TTL sweep");
-                continue;
-            };
-            match supervisor.sweep(ttl, live).await {
+            match supervisor.sweep(ttl, LiveSessions::read()).await {
                 Ok(swept) if !swept.is_empty() => {
                     info!(
                         count = swept.len(),
@@ -403,15 +408,15 @@ fn spawn_handler(stream: UnixStream, ctx: &Ctx, connections: &Arc<Semaphore>, li
 /// Wait (bounded) for in-flight connection tasks to finish. Each task holds one
 /// permit, so all [`MAX_CONNECTIONS`] permits being free again means every task
 /// has completed and flushed its reply (e.g. a committed publish's ack).
-async fn drain_connections(connections: &Arc<Semaphore>, max_connections: usize) {
+async fn drain_connections(connections: &Arc<Semaphore>, max_connections: usize, grace: Duration) {
     let all = max_connections as u32;
-    match tokio::time::timeout(SHUTDOWN_GRACE, connections.acquire_many(all)).await {
+    match tokio::time::timeout(grace, connections.acquire_many(all)).await {
         Ok(Ok(_permits)) => info!("drained in-flight connections"),
         // The semaphore is never closed while we hold `connections`, so this arm
         // is unreachable in practice; treat it as "nothing to drain".
         Ok(Err(_closed)) => {}
         Err(_elapsed) => warn!(
-            grace = ?SHUTDOWN_GRACE,
+            ?grace,
             "shutdown grace elapsed with connections still in flight"
         ),
     }
@@ -552,6 +557,7 @@ fn request_op(request: &Request) -> &'static str {
         Request::History { .. } => "history",
         Request::EndSession { .. } => "end_session",
         Request::ResumeSession { .. } => "resume_session",
+        Request::CheckWake { .. } => "check_wake",
     }
 }
 
@@ -575,7 +581,8 @@ fn request_session(request: &Request) -> Option<&SessionId> {
         | Request::WatchReviewRequests { session, .. }
         | Request::UnwatchReviewRequests { session, .. }
         | Request::EndSession { session }
-        | Request::ResumeSession { session } => Some(session),
+        | Request::ResumeSession { session }
+        | Request::CheckWake { session } => Some(session),
         // For a send, the session that acted is the SENDER (the recipient is
         // logged by the agents module with both ends) — and there may be none, when
         // a human sent it. `agents` marks its caller and otherwise ignores it, so it
@@ -624,7 +631,8 @@ fn request_topic(request: &Request) -> Option<&Topic> {
         | Request::Agents { .. }
         | Request::Topics { .. }
         | Request::EndSession { .. }
-        | Request::ResumeSession { .. } => None,
+        | Request::ResumeSession { .. }
+        | Request::CheckWake { .. } => None,
     }
 }
 
@@ -751,6 +759,13 @@ async fn dispatch(ctx: &Ctx, request: Request) -> Response {
         } => history(storage, session, topic, within_ms, limit).await,
         Request::EndSession { session } => end_session(storage, supervisor, session).await,
         Request::ResumeSession { session } => resume_session(storage, supervisor, session).await,
+        Request::CheckWake { session } => {
+            let (verdict, codex_home) = mailbox::doctor::daemon_wake_verdict(&session).await;
+            Response::WakeChecked {
+                verdict,
+                codex_home,
+            }
+        }
     }
 }
 
@@ -781,15 +796,14 @@ async fn send(
 
 /// Thin translation over [`mailbox::agents::list`] (card-16 discovery).
 ///
-/// The live-session scan happens HERE, once per request: it shells out to `ps`, so
-/// it must not be repeated per listed agent. An unreadable process table yields an
-/// empty set, i.e. every agent reads `live: false` — an understatement, never a
-/// claim that an absent agent is there.
+/// Liveness is read HERE, once per request, rather than per listed agent. A session
+/// whose harness cannot be read reads `live: false` — an understatement, never a claim
+/// that an absent agent is there.
 ///
 /// `caller` is optional and only decides which row is marked `is_self`; a human
 /// listing the fleet sees the same fleet with nothing marked.
 async fn agents(storage: &Storage, caller: Option<SessionId>) -> Response {
-    let live = mailbox::doctor::live_claude_sessions().unwrap_or_default();
+    let live = LiveSessions::read();
     match mailbox::agents::list(storage, &live, caller.as_ref()).await {
         Ok(agents) => Response::Agents {
             agents: agents

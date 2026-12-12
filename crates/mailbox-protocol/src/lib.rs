@@ -64,7 +64,7 @@ pub use message::{
     Ack, Baseline, ErrorCode, Event, Message, ProtocolError, Publish, ReadRequest, ReadResponse,
     Subscribe, Unsubscribe,
 };
-pub use session::SessionId;
+pub use session::{CodexThreadId, Harness, InvalidCodexThreadId, SessionId};
 pub use slack::{
     SLACK_BOT_CONFIG_KIND, SlackChannelId, SlackTargetError, SlackTs, SlackWatch, slack_bot_topic,
 };

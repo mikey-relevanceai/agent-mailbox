@@ -1,4 +1,9 @@
-//! The wake path: telling an idle Claude Code session that mail has arrived.
+//! The wake path: telling an idle session that mail has arrived.
+//!
+//! What follows describes Claude Code. A Codex session is woken by `codex queue`
+//! instead ([`crate::codex_wakes`], ADR-0038), under the same two rules: pointer, not
+//! payload, and nothing sent idly. The session id says which wire, so neither is a
+//! fallback for the other.
 //!
 //! # The whole mechanism, in one line
 //!
@@ -46,14 +51,15 @@ use std::path::{Path, PathBuf};
 
 use tracing::{info, warn};
 
-use mailbox_protocol::Topic;
+use mailbox_protocol::{CodexThreadId, Topic};
 
 use crate::claude_registry::ClaudeRegistry;
+use crate::codex_wakes::CodexWakes;
 use crate::peer::{self, PeerDeliveryError};
 use crate::reminder::Wake;
 use crate::storage::SessionDigest;
 
-/// How one session's wake ended.
+/// How one Claude Code session's wake ended.
 ///
 /// Returned rather than logged in place so [`Waker::wake_all`] can aggregate, and so
 /// a test can assert each branch directly. Every variant carries what a reader needs
@@ -82,13 +88,14 @@ pub enum WakeOutcome {
     Failed { error: PeerDeliveryError },
 }
 
-/// The DAEMON side of wake: delivers a session's unread topic set to its inbox socket.
+/// The DAEMON side of wake: delivers a session's unread topic set to its harness.
 ///
-/// Cheap to clone; it holds one directory path. It never opens the database — it is
-/// handed the sessions to wake and what they have unread.
+/// Cheap to clone. For Claude Code it is handed the sessions to wake and what they have
+/// unread. For Codex it is handed only the sessions, and [`CodexWakes`] reads the rest.
 #[derive(Debug, Clone)]
 pub struct Waker {
     sessions_dir: PathBuf,
+    codex: CodexWakes,
 }
 
 impl Waker {
@@ -103,62 +110,40 @@ impl Waker {
     /// It is a PATH, not a registry: the *contents* are re-read on every publish,
     /// because sessions start, stop and resume constantly and a wake delivered to a
     /// socket that closed a minute ago is a lost wake.
-    pub fn new(sessions_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(sessions_dir: impl Into<PathBuf>, codex: CodexWakes) -> Self {
         Self {
             sessions_dir: sessions_dir.into(),
+            codex,
         }
     }
 
-    /// Deliver one session's wake.
-    ///
-    /// `socket` is that session's inbox socket if Claude Code bound one — see
-    /// [`ClaudeRegistry::inbox_socket`]. Passing it in (rather than looking it up here)
-    /// keeps the decision a pure function of its inputs, so every branch is testable
-    /// without a registry on disk.
-    ///
-    /// An empty unread set is never delivered: see the module docs. There is no
-    /// anti-loop between here and the model. It reports [`WakeOutcome::NothingUnread`]
-    /// — NOT `NoInbox`, which is a fault and this is not.
-    pub fn deliver(&self, mail: &SessionDigest, socket: Option<&Path>) -> WakeOutcome {
-        let Some(wake) = Wake::of(mail) else {
-            return WakeOutcome::NothingUnread;
-        };
-        let Some(socket) = socket else {
-            return WakeOutcome::NoInbox;
-        };
-        match peer::deliver(socket, &wake.render()) {
-            Ok(()) => WakeOutcome::Delivered,
-            Err(error) => WakeOutcome::Failed { error },
-        }
-    }
-
-    /// Wake every session in `unread_by_session`, then log the aggregate outcome.
+    /// Wake every Claude Code session in `unread_by_session` and log how they fared, and
+    /// start the wakes of the Codex sessions in `codex`, which log their own.
     ///
     /// Reads Claude Code's session registry ONCE per publish and never caches it.
-    pub fn wake_all(&self, unread_by_session: &[SessionDigest], topic: &Topic) {
-        let registry = ClaudeRegistry::read_dir(&self.sessions_dir);
-        self.wake_all_with_registry(unread_by_session, topic, &registry);
-    }
-
-    /// The injectable core of [`Waker::wake_all`], taking the registry rather than
-    /// reading it, so the behaviour is testable against a fixture.
     ///
     /// `topic` is the just-published topic, used only for the log line — what each
     /// session is *told* comes from its own digest, which is why a subscriber sitting
     /// on older mail elsewhere hears about that too. A failure for one session is
     /// logged and skipped — the event is already durable, so delivery must never fail
     /// a publish, and the other subscribers still get their wake.
-    pub fn wake_all_with_registry(
+    pub fn wake_all(
         &self,
         unread_by_session: &[SessionDigest],
+        codex: Vec<CodexThreadId>,
         topic: &Topic,
-        registry: &ClaudeRegistry,
     ) {
+        let codex_started = codex.len();
+        for thread in codex {
+            self.codex.wake(thread);
+        }
+
+        let registry = ClaudeRegistry::read_dir(&self.sessions_dir);
         let (mut delivered, mut no_inbox, mut failed, mut quiet) = (0usize, 0usize, 0usize, 0usize);
 
         for mail in unread_by_session {
             let session = mail.session();
-            match self.deliver(mail, registry.inbox_socket(session)) {
+            match deliver(mail, registry.inbox_socket(session)) {
                 WakeOutcome::Delivered => delivered += 1,
                 // The ordinary no-op: this subscriber had nothing unread by the time we
                 // read it. Counted, never warned about.
@@ -187,8 +172,31 @@ impl Waker {
         // subscribers actually fared. Never the body.
         info!(
             topic = topic.as_str(),
-            delivered, no_inbox, failed, quiet, "woke subscribers after publish"
+            delivered, no_inbox, failed, quiet, codex_started, "woke subscribers after publish"
         );
+    }
+}
+
+/// Deliver one Claude Code session's wake.
+///
+/// `socket` is that session's inbox socket if Claude Code bound one — see
+/// [`ClaudeRegistry::inbox_socket`]. Passing it in (rather than looking it up here)
+/// keeps the decision a pure function of its inputs, so every branch is testable
+/// without a registry on disk.
+///
+/// An empty unread set is never delivered: see the module docs. There is no
+/// anti-loop between here and the model. It reports [`WakeOutcome::NothingUnread`]
+/// — NOT `NoInbox`, which is a fault and this is not.
+fn deliver(mail: &SessionDigest, socket: Option<&Path>) -> WakeOutcome {
+    let Some(wake) = Wake::of(mail) else {
+        return WakeOutcome::NothingUnread;
+    };
+    let Some(socket) = socket else {
+        return WakeOutcome::NoInbox;
+    };
+    match peer::deliver(socket, &wake.render()) {
+        Ok(()) => WakeOutcome::Delivered,
+        Err(error) => WakeOutcome::Failed { error },
     }
 }
 
@@ -241,10 +249,9 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let socket = dir.path().join("inbox.sock");
         let rx = listen_once(&socket);
-        let waker = Waker::new(dir.path());
         let unread = [digest("t.a", 1, vec![subject("new comment", None)])];
 
-        let outcome = waker.deliver(&mail(&unread), Some(socket.as_path()));
+        let outcome = deliver(&mail(&unread), Some(socket.as_path()));
 
         assert!(matches!(outcome, WakeOutcome::Delivered), "{outcome:?}");
         let line = rx
@@ -267,12 +274,10 @@ mod tests {
     /// reaching this means the socket went away after the agent subscribed.
     #[test]
     fn a_session_without_an_inbox_cannot_be_woken() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let waker = Waker::new(dir.path());
         let unread = [digest("t.a", 1, vec![])];
 
         assert!(matches!(
-            waker.deliver(&mail(&unread), None),
+            deliver(&mail(&unread), None),
             WakeOutcome::NoInbox
         ));
     }
@@ -285,9 +290,8 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let socket = dir.path().join("inbox.sock");
         let rx = listen_once(&socket);
-        let waker = Waker::new(dir.path());
 
-        let outcome = waker.deliver(&mail(&[]), Some(socket.as_path()));
+        let outcome = deliver(&mail(&[]), Some(socket.as_path()));
 
         assert!(
             matches!(outcome, WakeOutcome::NothingUnread),
@@ -309,7 +313,6 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let socket = dir.path().join("inbox.sock");
         let rx = listen_once(&socket);
-        let waker = Waker::new(dir.path());
         let unread = [digest(
             "t.a",
             1,
@@ -319,7 +322,7 @@ mod tests {
             )],
         )];
 
-        let outcome = waker.deliver(&mail(&unread), Some(socket.as_path()));
+        let outcome = deliver(&mail(&unread), Some(socket.as_path()));
 
         assert!(matches!(outcome, WakeOutcome::Delivered), "{outcome:?}");
         let line = rx
@@ -349,10 +352,9 @@ mod tests {
     #[test]
     fn a_dead_socket_is_reported_not_swallowed() {
         let dir = tempfile::TempDir::new().unwrap();
-        let waker = Waker::new(dir.path());
         let unread = [digest("t.a", 1, vec![])];
 
-        let outcome = waker.deliver(&mail(&unread), Some(&dir.path().join("gone.sock")));
+        let outcome = deliver(&mail(&unread), Some(&dir.path().join("gone.sock")));
 
         assert!(matches!(outcome, WakeOutcome::Failed { .. }), "{outcome:?}");
     }

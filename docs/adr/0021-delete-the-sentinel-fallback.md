@@ -122,6 +122,9 @@ register themselves, so they read as gone and cannot be woken.
   `FileChanged`, no `asyncRewake`), so nothing is lost in practice — but the sentinel
   was at least a shape a future harness could have implemented against. That door is
   now closed until such a harness offers its own primitive.
+
+  > **Amended by [ADR-0038](0038-codex-queue-is-the-codex-wake-wire.md).** Codex now
+  > offers one, `codex queue`, and the daemon wakes Codex sessions with it.
 - **Upgrading sweeps the old hooks.** A re-run of `install-hooks` removes every hook
   name we have ever installed, so an upgrade cannot leave a `FileChanged → wake`
   pointing at a subcommand the binary no longer has.

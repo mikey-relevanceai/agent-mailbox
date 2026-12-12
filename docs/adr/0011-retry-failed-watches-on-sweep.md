@@ -15,6 +15,8 @@
   [ADR-0010](0010-resume-watches-on-restart.md), whose `Failed`-is-terminal carve-out
   this softens for a watch whose session is still alive.
 - Amended by: [ADR-0017](0017-daemon-bumps-the-sentinel.md) (the liveness signal),
+  [ADR-0038](0038-codex-queue-is-the-codex-wake-wire.md) (a session whose liveness cannot
+  be read counts as alive here),
   and [ADR-0023](0023-one-give-up-notice-per-outage.md) (the retry still happens
   every sweep; it no longer re-publishes the give-up each time).
 

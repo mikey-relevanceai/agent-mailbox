@@ -138,8 +138,9 @@ MVP rules:
    and a resume of the same session id restores it and restarts the adapter
    ([ADR-0026](../adr/0026-suspend-watches-on-session-end.md)).
 6. **Bridge restart.** Resume a watch only if at least one interested session is
-   still alive; otherwise mark stopped (fail safe: missed events > zombie API
-   load). The session-liveness probe is a **live Claude Code process carrying that
+   still alive, or it cannot be read whether one is
+   ([ADR-0038](../adr/0038-codex-queue-is-the-codex-wake-wire.md)); otherwise mark
+   stopped (fail safe: missed events > zombie API load). The session-liveness probe is a **live Claude Code process carrying that
    session id** ([ADR-0017](../adr/0017-daemon-bumps-the-sentinel.md), superseding
    ADR-0009's watcher pidfile) — the same signal the TTL sweeper trusts. **Resolved (ADR-0010):** this rule
    originally deferred the probe and defaulted to "do not resume orphan watches";

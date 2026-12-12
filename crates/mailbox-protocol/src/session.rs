@@ -14,10 +14,18 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Identity of a Claude/Codex session that expresses interest in a topic or
-/// watch. Sourced from the harness (hook `session_id`); the bridge treats it as
-/// an opaque label. Branded so it cannot be swapped with a `Topic` or any other
-/// string at a call site.
+/// What a Codex session's [`SessionId`] starts with; the rest is its thread id.
+///
+/// The harness is part of the id, so it is never inferred from what an id looks like
+/// ([ADR-0038](../../../docs/adr/0038-codex-queue-is-the-codex-wake-wire.md)). Both
+/// harnesses use bare UUIDs of their own, and a Claude Code id never starts with this.
+const CODEX_PREFIX: &str = "codex-";
+
+/// Identity of a Claude Code or Codex session that expresses interest in a topic or
+/// watch. Sourced from the harness (hook `session_id`). A Claude Code id is stored as
+/// Claude Code wrote it; a Codex one is `codex-<thread id>`, and [`SessionId::harness`]
+/// tells them apart. Otherwise an opaque label. Branded so it cannot be swapped with a
+/// `Topic` or any other string at a call site.
 ///
 /// The inner string is private and minted only through [`SessionId::new`] — so a
 /// call site cannot reach in and treat it as a bare `String`.
@@ -32,6 +40,22 @@ impl SessionId {
     /// string-like so call sites need not pre-convert.
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
+    }
+
+    /// The id of the Codex session running `thread`.
+    pub fn codex(thread: &CodexThreadId) -> Self {
+        Self(format!("{CODEX_PREFIX}{}", thread.as_str()))
+    }
+
+    /// Which harness this session belongs to, and so how it is found and woken.
+    ///
+    /// Only a well-formed `codex-<thread id>` is Codex. Anything else is looked up in
+    /// Claude Code's registry, where an id it never issued reads as unregistered.
+    pub fn harness(&self) -> Harness {
+        match self.0.strip_prefix(CODEX_PREFIX).map(CodexThreadId::parse) {
+            Some(Ok(thread)) => Harness::Codex(thread),
+            Some(Err(_)) | None => Harness::ClaudeCode,
+        }
     }
 
     /// Borrow as a string slice (for binding into SQL, argv, or logs).
@@ -71,9 +95,95 @@ impl SessionId {
     }
 }
 
+/// The harness a session runs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Harness {
+    ClaudeCode,
+    /// Codex, with the thread id its CLI and lock files use.
+    Codex(CodexThreadId),
+}
+
+/// A Codex thread id: a lowercase, hyphenated UUID, as Codex writes it.
+///
+/// Parsed rather than trusted because it becomes a file name
+/// (`thread-writer-locks/<id>.lock`) and a `codex queue --thread` argument. Codex also
+/// accepts a session *name* there, so an unparsed value could address another session.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CodexThreadId(String);
+
+/// The value is not a Codex thread id.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{value:?} is not a Codex thread id (a lowercase UUID)")]
+pub struct InvalidCodexThreadId {
+    value: String,
+}
+
+impl CodexThreadId {
+    pub fn parse(raw: &str) -> Result<Self, InvalidCodexThreadId> {
+        let well_formed = raw.len() == 36
+            && raw.bytes().enumerate().all(|(at, byte)| match at {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+            });
+        if well_formed {
+            Ok(Self(raw.to_string()))
+        } else {
+            Err(InvalidCodexThreadId {
+                value: raw.to_string(),
+            })
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::SessionId;
+    use super::{CodexThreadId, Harness, SessionId};
+
+    const THREAD: &str = "01a2690f-d5c4-7953-abe8-3bb2fff475a0";
+
+    /// The same UUID under the two harnesses is two different sessions.
+    #[test]
+    fn a_codex_session_is_never_the_claude_session_with_the_same_uuid() {
+        let thread = CodexThreadId::parse(THREAD).unwrap();
+        let codex = SessionId::codex(&thread);
+
+        assert_eq!(codex.as_str(), format!("codex-{THREAD}"));
+        assert_eq!(codex.harness(), Harness::Codex(thread));
+        assert_eq!(SessionId::new(THREAD).harness(), Harness::ClaudeCode);
+        assert_ne!(codex, SessionId::new(THREAD));
+    }
+
+    /// Storage and the wire hand back bare strings, so the harness must survive them.
+    #[test]
+    fn the_harness_survives_a_round_trip_through_a_string() {
+        let codex = SessionId::codex(&CodexThreadId::parse(THREAD).unwrap());
+        assert_eq!(SessionId::new(codex.as_str()).harness(), codex.harness());
+    }
+
+    /// A thread id becomes a path segment and an argument to `codex`.
+    #[test]
+    fn only_a_lowercase_uuid_is_a_codex_thread_id() {
+        for bad in [
+            "",
+            "my-session-name",
+            "../../etc/passwd",
+            "01A2690F-D5C4-7953-ABE8-3BB2FFF475A0",
+            "01a2690fd5c47953abe83bb2fff475a0",
+            "01a2690f-d5c4-7953-abe8-3bb2fff475a0x",
+            "--message-d5c4-7953-abe8-3bb2fff475a",
+        ] {
+            assert!(CodexThreadId::parse(bad).is_err(), "{bad:?}");
+            assert_eq!(
+                SessionId::new(format!("codex-{bad}")).harness(),
+                Harness::ClaudeCode,
+                "{bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn encodes_lowercase_safe_session_ids_unchanged() {

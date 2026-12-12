@@ -132,6 +132,10 @@ pub fn mailbox_bin() -> &'static str {
 pub fn mailbox_command() -> Command {
     let mut cmd = Command::new(mailbox_bin());
     cmd.env_remove("CLAUDE_CODE_SESSION_ID");
+    cmd.env_remove("CODEX_THREAD_ID");
+    // Nor may a test read the developer's real Codex sessions, or queue a turn to one.
+    cmd.env("CODEX_HOME", "/nonexistent/codex-home");
+    cmd.env("MAILBOX_CODEX_BIN", "/nonexistent/codex");
     cmd
 }
 
@@ -300,7 +304,13 @@ impl Env {
     /// resolvers pointed at the freshly built binaries and the github-pr poller's
     /// `gh` overridden to the fake. Blocks until the socket is accepting.
     pub fn start_daemon(&self) -> Daemon {
+        self.start_daemon_with(&[])
+    }
+
+    /// [`Env::start_daemon`] with more of its environment set.
+    pub fn start_daemon_with(&self, extra_env: &[(&str, &std::ffi::OsStr)]) -> Daemon {
         let child = mailbox_command()
+            .envs(extra_env.iter().copied())
             .arg("serve")
             .env("AGENT_MAILBOX_DB", &self.db_path)
             // tempdir root — without this a test would bump files under the
@@ -608,7 +618,7 @@ impl Drop for Daemon {
 
 /// A process that looks like Claude Code to the ONE liveness signal the bridge
 /// trusts: an entry in Claude Code's session registry whose pid is still running
-/// ([`mailbox::doctor::live_from`]).
+/// ([`mailbox::claude_registry::live_from`]).
 ///
 /// It used to be a symlink to `/bin/sh` named `claude`, carrying `--session-id` in
 /// its argv, because liveness was reconstructed by parsing `ps` output. Claude Code
@@ -674,7 +684,7 @@ impl FakeClaude {
     /// Whether the bridge would currently consider this session live.
     fn is_live(&self) -> bool {
         let registry = mailbox::claude_registry::ClaudeRegistry::read_dir(&self.sessions_dir);
-        mailbox::doctor::live_from(&registry)
+        mailbox::claude_registry::live_from(&registry)
             .is_some_and(|live| live.contains(&mailbox::storage::SessionId::new(&self.session)))
     }
 
@@ -689,7 +699,7 @@ impl FakeClaude {
             Duration::from_secs(10),
             || {
                 let registry = mailbox::claude_registry::ClaudeRegistry::read_dir(&sessions_dir);
-                mailbox::doctor::live_from(&registry)
+                mailbox::claude_registry::live_from(&registry)
                     .is_none_or(|live| !live.contains(&mailbox::storage::SessionId::new(&session)))
                     .then_some(())
             },

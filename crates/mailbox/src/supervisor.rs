@@ -48,8 +48,8 @@
 //! # Bridge restart (resume iff a live session wants it)
 //!
 //! [`reconcile_startup`] restores the invariant on daemon start: it resumes a
-//! watch iff some session holding an interest in it still has a live Claude Code
-//! process (ADR-0017's probe), and marks the rest `Stopped`, clearing their stale
+//! watch iff some session holding an interest in it is not known to have ended
+//! ([`crate::live_sessions`]), and marks the rest `Stopped`, clearing their stale
 //! pids.
 //! That is design/01 rule 6 as written — the rule always wanted this and only
 //! defaulted to "never resume" for want of a liveness probe. Resuming nothing is
@@ -64,7 +64,7 @@
 //! concrete adapter — tests inject a fixture, card 10 injects the real
 //! `github-pr` poller.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -76,13 +76,14 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
 
-use mailbox_protocol::SessionId;
 use mailbox_protocol::{Topic, slack_bot_topic, stub_topic};
 
 use crate::bus::Bus;
 use crate::clock::now_millis;
 use crate::host::subprocess::{AdapterSpec, BoundTopics, SubprocessTransport};
 use crate::host::{AdapterConfig, AdapterExit, AdapterHost, BaselineSink};
+use crate::live_sessions::LiveSessions;
+use crate::liveness::Liveness;
 use crate::storage::{
     Pid, Storage, StorageError, Watch, WatchId, WatchKind, WatchState, WatchTarget,
 };
@@ -269,14 +270,15 @@ impl Supervisor {
     /// the interests left older than `ttl` (ADR-0026), and stop any adapter whose interest
     /// thereby reached zero. Returns the watches that were swept to zero.
     ///
-    /// `live` is the set of session ids that currently have a Claude Code process
-    /// ([`crate::doctor::live_claude_sessions`]), read ONCE by the caller and handed
-    /// in: the scan shells out to `ps`, so doing it per session would turn one sweep
-    /// into one process spawn per interested session.
+    /// A session whose liveness is unknown is refreshed like a live one: an unreadable
+    /// source must not reap a live agent's watches.
+    ///
+    /// `live` is read ONCE by the caller ([`LiveSessions::read`]) and handed in, so one
+    /// sweep judges every session on the same evidence.
     pub async fn sweep(
         &self,
         ttl: Duration,
-        live: BTreeSet<SessionId>,
+        live: LiveSessions,
     ) -> Result<Vec<WatchId>, SupervisorError> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -347,24 +349,24 @@ impl Supervisor {
 /// pollers; three had live sessions still waiting on them.
 ///
 /// [ADR-0017](../../docs/adr/0017-daemon-bumps-the-sentinel.md) supplies the probe
-/// rule 6 was waiting for: a session is alive iff a Claude Code process still
-/// carries its id in argv ([`crate::doctor::live_claude_sessions`]) — the same
-/// signal the TTL sweeper trusts. Rule 6's condition is therefore now decidable,
-/// and this implements it as written. (ADR-0009 answered the same question from the
+/// rule 6 was waiting for: whether a session still has a process
+/// ([`crate::live_sessions`]) — the same signal the TTL sweeper trusts. Rule 6's
+/// condition is therefore now decidable, and this implements it as written. (ADR-0009 answered the same question from the
 /// detached watcher's pidfile; that watcher is gone, and its pidfile routinely
 /// outlived the agent it belonged to.)
 ///
 /// # What it does
 ///
-/// A watch is resumed iff some session holding an interest in it is in `live`. That
-/// covers both a watch left `Running` by the previous daemon and one left `Stopped`
+/// A watch is resumed iff some session holding an interest in it is live, or `live`
+/// cannot tell: an unreadable source proves nothing, and nothing starts a skipped watch
+/// later. That covers both a watch left `Running` by the previous daemon and one left `Stopped`
 /// **with interest still attached** — an inconsistent state that the old no-resume
 /// path itself created, and which would otherwise never heal, since `Stopped` means
 /// "torn down, last interest gone" and this contradicts it.
 ///
 /// A watch left `Running` that is NOT resumed is marked `Stopped`, clearing the
 /// previous daemon's stale pid — the unchanged fail-safe: an interest whose
-/// session cannot be proven alive gets no poller, so a dead session's watch cannot
+/// session is known to have ended gets no poller, so a dead session's watch cannot
 /// resurrect a zombie API-poller. The TTL sweeper reclaims the leftover interest.
 /// A `Desired` watch is left alone when it is not resumed: it carries no stale pid
 /// to clear, so demoting it would be churn.
@@ -379,7 +381,7 @@ impl Supervisor {
 pub async fn reconcile_startup(
     storage: &Storage,
     supervisor: &Supervisor,
-    live: &BTreeSet<SessionId>,
+    live: &LiveSessions,
 ) -> Result<(), SupervisorError> {
     for watch in storage.list_watches().await? {
         if matches!(watch.state, WatchState::Failed) {
@@ -393,9 +395,12 @@ pub async fn reconcile_startup(
         }
 
         let sessions = storage.list_watch_interest_sessions(watch.id).await?;
-        let wanted = sessions.iter().any(|s| live.contains(s));
+        // Unknown counts as wanted. Nothing retries a watch that was not started here, so
+        // skipping it could leave a running session deaf; the sweep stops it if the
+        // session turns out to have ended.
+        let wanted = |session| live.liveness(session) != Liveness::NotLive;
 
-        if wanted {
+        if sessions.iter().any(wanted) {
             // `ensure_running` owns the state transition (and is idempotent), so
             // the stale pid is replaced by the new child's rather than cleared.
             supervisor.ensure_running(watch.id).await?;
@@ -405,7 +410,8 @@ pub async fn reconcile_startup(
                 repo = %watch.target.repo_column(),
                 pr = watch.target.pr_column(),
                 interested = sessions.len(),
-                "resumed watch on startup; an interested session is still running (design/01 rule 6)"
+                proven_live = sessions.iter().any(|session| live.is_live(session)),
+                "resumed watch on startup; an interested session is not known to have ended (design/01 rule 6)"
             );
         } else if let WatchState::Running { pid } = watch.state {
             // Write the state first, then log what happened — never log the write
@@ -530,10 +536,9 @@ enum Command {
     },
     Sweep {
         ttl: Duration,
-        /// The sessions with a live Claude Code process — the sweep's liveness
-        /// evidence. Passed per-call for the same reason `ttl` is: it is the
+        /// Which sessions still have a process — the sweep's liveness evidence. Passed per-call for the same reason `ttl` is: it is the
         /// caller's measurement, not supervisor state.
-        live: BTreeSet<SessionId>,
+        live: LiveSessions,
         reply: oneshot::Sender<Result<Vec<WatchId>, SupervisorError>>,
     },
     RunningPid {
@@ -1079,17 +1084,15 @@ impl Actor {
         Ok(())
     }
 
-    /// Refresh the interests of every session that still has a Claude Code process,
-    /// then sweep what is left stale and stop the adapter of any watch swept to zero.
+    /// Refresh the interests of every session not known to have ended, then sweep what is left stale and stop the adapter of any watch swept to zero.
     ///
     /// The refresh pass is what makes the TTL safe (ADR-0009, superseded by
     /// ADR-0017). An idle session is SILENT by design — zero turns, zero requests —
     /// so silence carries no information about whether it is alive, and a TTL keyed
     /// on the session's own traffic reaps exactly the healthy idle sessions the
-    /// on-demand wake exists to enable. Liveness therefore comes from the process
-    /// table: Claude Code carries the session id in its own argv, so "is this agent
-    /// still running?" is answerable from outside with no agent cooperation, no timer
-    /// in the harness and no model turn. That makes the invariant *an interest lives
+    /// on-demand wake exists to enable. Liveness therefore comes from
+    /// [`crate::live_sessions`], so "is this agent still running?" is answerable from
+    /// outside with no agent cooperation, no timer in the harness and no model turn. That makes the invariant *an interest lives
     /// iff its session's agent lives*, and leaves the TTL as what it was always
     /// documented to be: the backstop for a session that hard-died without a
     /// `SessionEnd`.
@@ -1100,18 +1103,21 @@ impl Actor {
     async fn sweep(
         &mut self,
         ttl: Duration,
-        live: &BTreeSet<SessionId>,
+        live: &LiveSessions,
     ) -> Result<Vec<WatchId>, SupervisorError> {
         let now = now_millis();
         for session in self.storage.list_interest_sessions().await? {
-            if live.contains(&session) {
+            let liveness = live.liveness(&session);
+            if liveness != Liveness::NotLive {
                 let refreshed = self
                     .storage
                     .touch_session_interests(session.clone(), now)
                     .await?;
                 debug!(
                     session = session.as_str(),
-                    refreshed, "refreshed a live session's interests"
+                    ?liveness,
+                    refreshed,
+                    "refreshed the interests of a session not known to have ended"
                 );
             }
         }
@@ -1148,24 +1154,24 @@ impl Actor {
     ///
     /// The sweeper already proves session liveness from the process table, so it
     /// is the natural owner of a slow retry: once per sweep it re-attempts each
-    /// `Failed` watch that still has a live interested session. [`ensure_running`]
+    /// `Failed` watch that still has an interested session not known to have ended. [`ensure_running`]
     /// starts a fresh attempt — the failure streak was cleared at give-up — so a
     /// transient failure recovers within one sweep, while a genuinely broken
     /// adapter simply crash-loops back to `Failed` and waits for the next sweep.
     /// Retries are therefore bounded to one backoff burst per (slow) sweep
     /// interval, and stop entirely the moment the session ends and its interest is
-    /// reclaimed. A `Failed` watch with no live interested session is left alone —
+    /// reclaimed. A `Failed` watch whose interested sessions have all ended is left alone —
     /// no zombie retries, the same liveness invariant as the TTL sweep itself.
-    async fn retry_failed_watches(
-        &mut self,
-        live: &BTreeSet<SessionId>,
-    ) -> Result<(), SupervisorError> {
+    async fn retry_failed_watches(&mut self, live: &LiveSessions) -> Result<(), SupervisorError> {
         for watch in self.storage.list_watches().await? {
             if !matches!(watch.state, WatchState::Failed) {
                 continue;
             }
             let sessions = self.storage.list_watch_interest_sessions(watch.id).await?;
-            if sessions.iter().any(|s| live.contains(s)) {
+            if sessions
+                .iter()
+                .any(|s| live.liveness(s) != Liveness::NotLive)
+            {
                 // Log after the retry is issued, not before — never claim a retry
                 // that a propagated error would abort (mirrors `reconcile_startup`).
                 self.ensure_running(watch.id).await?;
@@ -1175,7 +1181,7 @@ impl Actor {
                     repo = %watch.target.repo_column(),
                     pr = watch.target.pr_column(),
                     interested = sessions.len(),
-                    "retried a failed watch; an interested session is still alive (slow background retry)"
+                    "retried a failed watch; an interested session has not ended (slow background retry)"
                 );
             }
         }

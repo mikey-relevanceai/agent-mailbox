@@ -33,15 +33,24 @@
 //! and is matched exhaustively at the CLI edge. That way "we only printed" always
 //! arrives with the reason attached, instead of the user being left to guess.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use crate::atomic::{write_atomic, write_atomic_guarded};
-use crate::home::{CLAUDE_DIR, harness_home};
+use crate::home::{CLAUDE_DIR, codex_home_to_install_into, harness_home};
 
 /// Claude Code's settings file inside its config dir (`~/.claude/settings.json`).
 const SETTINGS_FILE: &str = "settings.json";
+
+/// Codex's hooks file inside its config dir (`$CODEX_HOME/hooks.json`).
+const CODEX_HOOKS_FILE: &str = "hooks.json";
+
+/// Seconds Codex gives each hook. The SessionEnd one is the most Codex allows (1 by
+/// default, 3 at most: <https://developers.openai.com/codex/hooks>), because `cleanup` retries a bridge that is down.
+const CODEX_SESSION_START_TIMEOUT_SECS: u32 = 10;
+const CODEX_SESSION_END_TIMEOUT_SECS: u32 = 3;
 
 /// Where `install-hooks` will put the snippet — and, when it will not, why.
 ///
@@ -115,6 +124,34 @@ pub fn settings_target(explicit: Option<PathBuf>) -> SettingsTarget {
     resolve_settings_target(explicit, harness_home().as_deref(), |path| path.exists())
 }
 
+/// Where `install-hooks --codex` will put the snippet.
+///
+/// Unlike Claude Code's `settings.json`, `hooks.json` holds nothing but hooks and is
+/// absent until somebody adds one. So what shows Codex is in use is its config
+/// directory, and the file is created in it.
+pub fn codex_hooks_target(explicit: Option<PathBuf>) -> SettingsTarget {
+    resolve_codex_hooks_target(explicit, codex_home_to_install_into().as_deref(), |path| {
+        path.is_dir()
+    })
+}
+
+fn resolve_codex_hooks_target(
+    explicit: Option<PathBuf>,
+    codex_home: Option<&Path>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> SettingsTarget {
+    if let Some(path) = explicit {
+        return SettingsTarget::Explicit(path);
+    }
+    match codex_home {
+        Some(home) if is_dir(home) => SettingsTarget::DefaultFound(home.join(CODEX_HOOKS_FILE)),
+        Some(home) => SettingsTarget::NoDefault {
+            looked_at: Some(home.to_path_buf()),
+        },
+        None => SettingsTarget::NoDefault { looked_at: None },
+    }
+}
+
 /// How to render the hooks snippet: the binary to invoke, and the hook timeout.
 #[derive(Debug, Clone)]
 pub struct HookInstallSpec {
@@ -178,8 +215,39 @@ pub fn hooks_snippet(spec: &HookInstallSpec) -> Value {
     })
 }
 
-/// Merge [`hooks_snippet`] into an existing `settings.json` value: **our** hook
-/// groups are replaced, everyone else's are left exactly as they were.
+/// The same two hooks for Codex's `hooks.json` (ADR-0038).
+///
+/// `--codex` is what tells the hook whose session it is: the two harnesses send the
+/// same payload shape, and an id taken for the other harness's would never be woken.
+/// `matcher` is left out, which is how Codex spells "every source".
+pub fn codex_hooks_snippet(spec: &HookInstallSpec) -> Value {
+    let group = |command: String, timeout: u32| {
+        json!([{
+            "hooks": [{
+                "type": "command",
+                "command": format!("{command} --codex"),
+                "timeout": timeout,
+            }],
+        }])
+    };
+    json!({
+        "hooks": {
+            "SessionStart": group(spec.session_start_command(), CODEX_SESSION_START_TIMEOUT_SECS),
+            "SessionEnd": group(spec.cleanup_command(), CODEX_SESSION_END_TIMEOUT_SECS),
+        }
+    })
+}
+
+/// Merge [`hooks_snippet`] or [`codex_hooks_snippet`] into an existing document:
+/// **our** hooks are replaced, everyone else's are left exactly as they were, even in a
+/// group that holds both.
+///
+/// # Everyone else's groups stay put
+///
+/// Codex records the user's trust in a hook under its position in the file
+/// (`…/hooks.json:session_start:<group>:<hook>`). Moving one would make Codex ask again
+/// about hooks nobody changed, and skip them until somebody answers. So a new group goes
+/// last, and a re-install puts ours back where it was.
 ///
 /// # Why ours are identified by shape, not by their exact command string
 ///
@@ -187,7 +255,7 @@ pub fn hooks_snippet(spec: &HookInstallSpec) -> Value {
 /// `--max-block-ms`) append a SECOND arm group instead of updating the first —
 /// leaving a stale hook pointing at the old, possibly deleted, binary. That is the
 /// documented install flow (run it once from `target/`, again from `~/.local/bin`),
-/// so it was not a corner case. A group is ours if any of its commands is a
+/// so it was not a corner case. A hook is ours if its command is a
 /// `<bin> harness arm|cleanup` invocation ([`is_our_command`]) — whatever the bin
 /// path or flags — so a re-run *updates in place*.
 ///
@@ -213,30 +281,34 @@ pub fn merge_into_settings(mut existing: Value, snippet: &Value) -> Value {
     }
     let hooks = hooks.as_object_mut().expect("hooks is an object");
 
-    // Pre-sweep: drop OUR hook groups from EVERY existing event, including ones the
-    // incoming snippet no longer writes. This is what makes an UPGRADE clean — a retired
-    // ADR-0006 `arm` hook on an event the current snippet writes differently (e.g. the
-    // `Stop` event now carries `ensure-watcher`, not the exit-2 `arm` re-arm) is removed
-    // here, so the old re-arm can never survive. Only OUR groups are removed (foreign
-    // hooks are left exactly as they were).
-    for groups in hooks.values_mut() {
+    // Drop OUR hooks from EVERY existing event, including ones the incoming snippet no
+    // longer writes. This is what makes an UPGRADE clean: a retired hook on an event we no
+    // longer use cannot survive.
+    let mut our_places = BTreeMap::new();
+    for (event, groups) in hooks.iter_mut() {
         if let Some(array) = groups.as_array_mut() {
-            array.retain(|group| !is_our_group(group));
+            if let Some(place) = array.iter().position(is_only_ours) {
+                our_places.insert(event.clone(), place);
+            }
+            array.retain(|group| !is_only_ours(group));
+            for shared in array.iter_mut() {
+                if let Some(hooks) = shared.get_mut("hooks").and_then(Value::as_array_mut) {
+                    hooks.retain(|hook| !is_our_hook(hook));
+                }
+            }
         }
     }
 
     for (event, incoming_groups) in incoming_hooks {
+        let place = our_places.get(&event).copied();
         let slot = hooks.entry(event).or_insert_with(|| json!([]));
         if !slot.is_array() {
             *slot = json!([]);
         }
         let array = slot.as_array_mut().expect("event slot is an array");
-        // Drop any previous generation of OUR hooks (a stale bin path, an old
-        // max-block), keeping every foreign group untouched...
-        array.retain(|group| !is_our_group(group));
-        // ...then install the current ones.
-        if let Some(groups) = incoming_groups.as_array() {
-            array.extend(groups.iter().cloned());
+        if let Value::Array(groups) = incoming_groups {
+            let at = place.unwrap_or(array.len());
+            array.splice(at..at, groups);
         }
     }
     existing
@@ -306,12 +378,22 @@ pub fn set_inbound_accept(mut existing: Value) -> Value {
     existing
 }
 
-/// Whether a hook group is one WE installed — i.e. it runs any agent-mailbox
-/// harness command. Matched on the command's shape rather than its exact text, so
-/// the group we planted with a different binary path or `--max-block-ms` is still
-/// recognised as ours and gets replaced rather than duplicated.
-fn is_our_group(group: &Value) -> bool {
-    group_commands(group).iter().any(|c| is_our_command(c))
+/// Whether every hook in a group is one WE installed, so the group can go. One that also
+/// holds somebody else's hook is theirs to keep.
+fn is_only_ours(group: &Value) -> bool {
+    group
+        .get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hooks| !hooks.is_empty() && hooks.iter().all(is_our_hook))
+}
+
+/// Matched on the command's shape rather than its exact text, so the hook we planted with
+/// a different binary path or `--max-block-ms` is still recognised as ours and gets
+/// replaced rather than duplicated.
+fn is_our_hook(hook: &Value) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(is_our_command)
 }
 
 /// Whether a command string is one of ours: `<any-bin> harness <sub>` where `<sub>`
@@ -340,21 +422,6 @@ fn is_our_command(command: &str) -> bool {
                 | Some("watch")
                 | Some("arm")
         )
-}
-
-/// The set of command strings a hook group runs.
-fn group_commands(group: &Value) -> Vec<String> {
-    group
-        .get("hooks")
-        .and_then(Value::as_array)
-        .map(|hooks| {
-            hooks
-                .iter()
-                .filter_map(|h| h.get("command").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 // ==== merging the snippet into a real settings.json on disk =====================
@@ -668,6 +735,133 @@ mod tests {
         HookInstallSpec {
             mailbox_bin: "/opt/mailbox".to_string(),
         }
+    }
+
+    /// The set of command strings a hook group runs.
+    fn group_commands(group: &Value) -> Vec<String> {
+        group
+            .get("hooks")
+            .and_then(Value::as_array)
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter_map(|h| h.get("command").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    // ==== Codex (ADR-0038) ====================================================
+
+    /// Another tool's SessionStart hook, as one really sits in a `hooks.json`.
+    fn foreign_codex_hooks() -> Value {
+        json!({ "hooks": { "SessionStart": [
+            { "hooks": [{ "type": "command", "command": "/opt/other/hook.sh", "timeout": 5 }] }
+        ]}})
+    }
+
+    /// Nobody but us writes a group like this, but a person can. Theirs must survive.
+    #[test]
+    fn a_hook_sharing_a_group_with_ours_is_kept() {
+        let theirs = json!({ "type": "command", "command": "/opt/notify.sh" });
+        let ours = json!({ "type": "command", "command": "/old/mailbox harness session-start" });
+        for (existing, snippet) in [
+            (json!([ours, theirs]), codex_hooks_snippet(&spec())),
+            (json!([theirs, ours]), hooks_snippet(&spec())),
+        ] {
+            let settings = json!({ "hooks": { "SessionStart": [{ "hooks": existing }] }});
+
+            let merged = merge_into_settings(settings, &snippet);
+
+            assert_eq!(
+                merged["hooks"]["SessionStart"],
+                json!([
+                    { "hooks": [theirs] },
+                    snippet["hooks"]["SessionStart"][0],
+                ])
+            );
+            assert_eq!(merge_into_settings(merged.clone(), &snippet), merged);
+        }
+    }
+
+    /// Codex skips a hook whose position changed until the user reviews it again, so an
+    /// install must leave everyone else's where it is.
+    #[test]
+    fn codex_hooks_go_after_the_ones_already_there() {
+        let merged = merge_into_settings(foreign_codex_hooks(), &codex_hooks_snippet(&spec()));
+
+        assert_eq!(
+            merged,
+            json!({ "hooks": {
+                "SessionStart": [
+                    { "hooks": [{ "type": "command", "command": "/opt/other/hook.sh", "timeout": 5 }] },
+                    { "hooks": [{
+                        "type": "command",
+                        "command": "/opt/mailbox harness session-start --codex",
+                        "timeout": 10,
+                    }] },
+                ],
+                "SessionEnd": [
+                    { "hooks": [{
+                        "type": "command",
+                        "command": "/opt/mailbox harness cleanup --codex",
+                        "timeout": 3,
+                    }] },
+                ],
+            }})
+        );
+    }
+
+    /// The same holds for a re-install when another tool added its hook after ours, and
+    /// for one that moves our binary.
+    #[test]
+    fn reinstalling_codex_hooks_moves_nothing() {
+        let mut installed =
+            merge_into_settings(foreign_codex_hooks(), &codex_hooks_snippet(&spec()));
+        let later = json!({ "hooks": [{ "type": "command", "command": "/opt/later.sh" }] });
+        installed["hooks"]["SessionStart"]
+            .as_array_mut()
+            .unwrap()
+            .push(later.clone());
+
+        assert_eq!(
+            merge_into_settings(installed.clone(), &codex_hooks_snippet(&spec())),
+            installed
+        );
+
+        let moved = merge_into_settings(
+            installed,
+            &codex_hooks_snippet(&HookInstallSpec {
+                mailbox_bin: "/new/mailbox".to_string(),
+            }),
+        );
+        let groups = moved["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(
+            groups[1]["hooks"][0]["command"],
+            "/new/mailbox harness session-start --codex"
+        );
+        assert_eq!(groups[2], later);
+    }
+
+    #[test]
+    fn codex_hooks_go_in_the_codex_home_only_if_there_is_one() {
+        let home = Path::new("/home/u/.codex");
+        assert_eq!(
+            resolve_codex_hooks_target(None, Some(home), |_| true),
+            SettingsTarget::DefaultFound("/home/u/.codex/hooks.json".into())
+        );
+        assert_eq!(
+            resolve_codex_hooks_target(None, Some(home), |_| false),
+            SettingsTarget::NoDefault {
+                looked_at: Some(home.into())
+            }
+        );
+        assert_eq!(
+            resolve_codex_hooks_target(Some("/x.json".into()), None, |_| false),
+            SettingsTarget::Explicit("/x.json".into())
+        );
     }
 
     // ==== crossSessionInbound (ADR-0020) ======================================
