@@ -67,6 +67,9 @@ const SKILL_FILE: &str = "SKILL.md";
 /// `install-hooks` shares.)
 const SKILLS_SUBDIR: &str = "skills";
 
+/// The cross-tool directory Codex reads user skills from.
+const AGENTS_DIR: &str = ".agents";
+
 /// What installing one skill did to its `SKILL.md`.
 ///
 /// Distinguished (rather than a bare "ok") so a re-run is *visibly* a no-op: the
@@ -228,6 +231,15 @@ pub fn default_skills_dir() -> Result<PathBuf, SkillInstallError> {
 fn resolve_skills_dir(home: Option<PathBuf>) -> Result<PathBuf, SkillInstallError> {
     let home = home.ok_or(SkillInstallError::NoHome)?;
     Ok(home.join(CLAUDE_DIR).join(SKILLS_SUBDIR))
+}
+
+/// Where Codex reads a user's skills (`<home>/.agents/skills`).
+///
+/// Not `$CODEX_HOME/skills`: Codex loads that too (seen on 0.166.0), but only this one
+/// is documented.
+pub fn codex_skills_dir() -> Result<PathBuf, SkillInstallError> {
+    let home = harness_home().ok_or(SkillInstallError::NoHome)?;
+    Ok(home.join(AGENTS_DIR).join(SKILLS_SUBDIR))
 }
 
 /// Install every [`SKILLS`] entry under `skills_dir`, one directory each.

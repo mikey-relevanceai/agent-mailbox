@@ -33,7 +33,8 @@ MVP crate details: [ADR-0002](0002-mvp-crate-stack.md). MVP product slice:
 - Moving to WASI later should not change topics, cursors, or harness code if the
   transport trait holds.
 - No remote publish surface until we deliberately add authenticated ingress.
-- Codex users get a weaker wake story until upstream ships a primitive.
+- Codex users get a weaker wake story until upstream ships a primitive. (It has:
+  [ADR-0038](0038-codex-queue-is-the-codex-wake-wire.md).)
 
 ## Alternatives considered
 

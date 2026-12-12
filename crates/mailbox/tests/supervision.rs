@@ -38,6 +38,7 @@ use std::time::Duration;
 use mailbox::bus::Bus;
 use mailbox::host::AdapterConfig;
 use mailbox::host::subprocess::AdapterSpec;
+use mailbox::liveness::LiveSessions;
 use mailbox::storage::{Cursor, SessionId, Storage, StorageConfig, Watch, WatchId, WatchState};
 use mailbox::supervisor::{
     AdapterResolver, ResolveError, ResolvedAdapter, RestartPolicy, Supervisor, reconcile_startup,
@@ -1116,9 +1117,13 @@ async fn ac5_bridge_restart_does_not_resume_watch_of_a_dead_session() {
 
     // Bridge restart with `s1` gone: no Claude Code process carries its id.
     let live = BTreeSet::new();
-    reconcile_startup(&storage, &supervisor, &live)
-        .await
-        .unwrap();
+    reconcile_startup(
+        &storage,
+        &supervisor,
+        &LiveSessions::of_claude(live.clone()),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         watch_state(&storage, watch_id).await,
@@ -1170,9 +1175,13 @@ async fn reconcile_startup_only_touches_running_watches() {
         .unwrap();
 
     let live = BTreeSet::new();
-    reconcile_startup(&storage, &supervisor, &live)
-        .await
-        .unwrap();
+    reconcile_startup(
+        &storage,
+        &supervisor,
+        &LiveSessions::of_claude(live.clone()),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         watch_state(&storage, desired).await,
@@ -1235,9 +1244,13 @@ async fn reconcile_startup_resumes_a_watch_whose_session_is_still_running() {
     // handed in by `serve` as one `ps` read per reconcile).
     let live = BTreeSet::from([s1.clone()]);
 
-    reconcile_startup(&storage, &supervisor, &live)
-        .await
-        .unwrap();
+    reconcile_startup(
+        &storage,
+        &supervisor,
+        &LiveSessions::of_claude(live.clone()),
+    )
+    .await
+    .unwrap();
 
     let pid = poll_until("adapter resumed on restart", || {
         let s = supervisor.clone();
@@ -1291,9 +1304,13 @@ async fn reconcile_startup_resumes_a_stopped_watch_of_a_running_session() {
         .unwrap();
     let live = BTreeSet::from([s1.clone()]);
 
-    reconcile_startup(&storage, &supervisor, &live)
-        .await
-        .unwrap();
+    reconcile_startup(
+        &storage,
+        &supervisor,
+        &LiveSessions::of_claude(live.clone()),
+    )
+    .await
+    .unwrap();
 
     let pid = poll_until("stopped-with-interest watch resumed on restart", || {
         let s = supervisor.clone();
@@ -1350,9 +1367,13 @@ async fn reconcile_startup_resumes_when_only_one_of_several_sessions_is_alive() 
     // Only `alive` still has a Claude Code process; `dead` does not.
     let live = BTreeSet::from([alive.clone()]);
 
-    reconcile_startup(&storage, &supervisor, &live)
-        .await
-        .unwrap();
+    reconcile_startup(
+        &storage,
+        &supervisor,
+        &LiveSessions::of_claude(live.clone()),
+    )
+    .await
+    .unwrap();
 
     poll_until("resumed because one of two sessions is alive", || {
         let s = supervisor.clone();
@@ -1399,9 +1420,13 @@ async fn reconcile_startup_leaves_a_failed_watch_alone() {
     // A live session — to prove liveness does NOT override the Failed skip.
     let live = BTreeSet::from([s1.clone()]);
 
-    reconcile_startup(&storage, &supervisor, &live)
-        .await
-        .unwrap();
+    reconcile_startup(
+        &storage,
+        &supervisor,
+        &LiveSessions::of_claude(live.clone()),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         watch_state(&storage, watch_id).await,
@@ -1456,7 +1481,10 @@ async fn ttl_sweeper_drops_stale_interest_and_stops_adapter() {
 
     // A fresh interest (last-seen stamped at `record`) is NOT stale under a 1s TTL.
     let swept = supervisor
-        .sweep(Duration::from_secs(1), live.clone())
+        .sweep(
+            Duration::from_secs(1),
+            LiveSessions::of_claude(live.clone()),
+        )
         .await
         .unwrap();
     assert!(swept.is_empty(), "a fresh interest must not be swept");
@@ -1467,7 +1495,7 @@ async fn ttl_sweeper_drops_stale_interest_and_stops_adapter() {
     let old = mailbox::clock::now_millis() - 10_000;
     storage.touch_interest(watch_id, s1, old).await.unwrap();
     let swept = supervisor
-        .sweep(Duration::from_secs(1), live)
+        .sweep(Duration::from_secs(1), LiveSessions::of_claude(live))
         .await
         .unwrap();
     assert_eq!(swept, vec![watch_id], "the stale interest's watch is swept");
@@ -1530,7 +1558,10 @@ async fn ttl_sweeper_spares_a_live_session_however_stale_its_last_seen() {
         .unwrap();
 
     let swept = supervisor
-        .sweep(Duration::from_secs(1), live.clone())
+        .sweep(
+            Duration::from_secs(1),
+            LiveSessions::of_claude(live.clone()),
+        )
         .await
         .unwrap();
     assert!(
@@ -1547,7 +1578,7 @@ async fn ttl_sweeper_spares_a_live_session_however_stale_its_last_seen() {
     // The sweep refreshed it rather than merely skipping it, so the next sweep is
     // decided by fresh evidence and not by the stale stamp we planted.
     let swept = supervisor
-        .sweep(Duration::from_secs(1), live)
+        .sweep(Duration::from_secs(1), LiveSessions::of_claude(live))
         .await
         .unwrap();
     assert!(swept.is_empty(), "the refresh must persist across sweeps");
@@ -1555,7 +1586,10 @@ async fn ttl_sweeper_spares_a_live_session_however_stale_its_last_seen() {
     // Once the agent has exited, the TTL backstop reclaims the watch as before.
     storage.touch_interest(watch_id, s1, ancient).await.unwrap();
     let swept = supervisor
-        .sweep(Duration::from_secs(1), BTreeSet::new())
+        .sweep(
+            Duration::from_secs(1),
+            LiveSessions::of_claude(BTreeSet::new()),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1729,7 +1763,7 @@ async fn sweep_retries_a_failed_watch_whose_session_is_alive() {
 
     // One sweep retries the failed watch; it comes back Running under a fresh pid.
     supervisor
-        .sweep(Duration::from_secs(3600), live)
+        .sweep(Duration::from_secs(3600), LiveSessions::of_claude(live))
         .await
         .unwrap();
     let pid = poll_until("failed watch retried to running", || {
@@ -1780,7 +1814,10 @@ async fn sweep_does_not_retry_a_failed_watch_of_a_dead_session() {
     // s1 is not in the live set: the sweep cannot prove the session alive. A long
     // TTL keeps the interest from being reaped, isolating the retry decision.
     supervisor
-        .sweep(Duration::from_secs(3600), BTreeSet::new())
+        .sweep(
+            Duration::from_secs(3600),
+            LiveSessions::of_claude(BTreeSet::new()),
+        )
         .await
         .unwrap();
 
@@ -1843,7 +1880,10 @@ async fn a_watch_that_keeps_failing_wakes_nobody_however_often_the_sweep_retries
     for round in 1..=3 {
         let before = attempts.load(Ordering::SeqCst);
         supervisor
-            .sweep(Duration::from_secs(3600), BTreeSet::from([s1.clone()]))
+            .sweep(
+                Duration::from_secs(3600),
+                LiveSessions::of_claude(BTreeSet::from([s1.clone()])),
+            )
             .await
             .unwrap();
         poll_until("sweep retried the failed watch and gave up again", || {
@@ -1917,7 +1957,10 @@ async fn a_flapping_watch_publishes_nothing_about_failing_or_recovering() {
     // nothing besides the stub publishes during it.
     healthy.store(true, Ordering::SeqCst);
     supervisor
-        .sweep(Duration::from_secs(3600), BTreeSet::from([s1.clone()]))
+        .sweep(
+            Duration::from_secs(3600),
+            LiveSessions::of_claude(BTreeSet::from([s1.clone()])),
+        )
         .await
         .unwrap();
     let pid = poll_until("failed watch retried to running", || {

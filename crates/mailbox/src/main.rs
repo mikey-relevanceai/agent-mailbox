@@ -9,10 +9,11 @@
 //! - [`control`] — the request/response types client and server share;
 //! - [`cli`] — the clap command layer, argument parsing, and output formatting.
 //!
-//! Two commands do not use the socket. `serve` *is* the daemon. `doctor` reads Claude
+//! Two commands do not need the socket. `serve` *is* the daemon. `doctor` reads Claude
 //! Code's session registry and the process table rather than the store, because a
 //! health check has to work when the daemon is the thing that is broken — which is
-//! exactly when a socket client cannot (ADR-0021).
+//! exactly when a socket client cannot (ADR-0021). It asks a daemon that is there about
+//! Codex sessions, and answers without one (ADR-0038).
 //!
 //! [`Storage`]: mailbox::storage::Storage
 //! [`Waker`]: mailbox::wake::Waker
@@ -40,32 +41,23 @@ fn main() -> ExitCode {
     // clean for `--json`).
     init_tracing(&cli.command);
 
-    match cli.command {
-        // `doctor` is socket-free by design: it reads Claude Code's own session
-        // registry and the process table, so a health check still works when the
-        // daemon is the thing that is broken. It needs no runtime.
-        Command::Doctor(args) => cli::run_doctor(cli::output_format(cli.json), &args),
-        // Everything else is async (socket client, or the serve daemon).
-        command => {
-            let runtime = match tokio::runtime::Runtime::new() {
-                Ok(runtime) => runtime,
-                Err(err) => {
-                    eprintln!("mailbox: could not start async runtime: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match runtime.block_on(cli::run(cli::output_format(cli.json), command)) {
-                // The command owns its exit code: almost always SUCCESS, but a REFUSED
-                // publish ("you have unread mail; read first") has its own, so a
-                // scripted publisher can tell "retry after reading" from a real error.
-                Ok(code) => code,
-                Err(err) => {
-                    // `{err:#}` includes the anyhow context chain. Goes to stderr,
-                    // so `--json` stdout is unaffected.
-                    eprintln!("mailbox: {err:#}");
-                    ExitCode::FAILURE
-                }
-            }
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("mailbox: could not start async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(cli::run(cli::output_format(cli.json), cli.command)) {
+        // The command owns its exit code: almost always SUCCESS, but a REFUSED
+        // publish ("you have unread mail; read first") has its own, so a
+        // scripted publisher can tell "retry after reading" from a real error.
+        Ok(code) => code,
+        Err(err) => {
+            // `{err:#}` includes the anyhow context chain. Goes to stderr,
+            // so `--json` stdout is unaffected.
+            eprintln!("mailbox: {err:#}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -79,7 +71,7 @@ fn is_wire_stderr(command: &Command) -> bool {
     matches!(
         command,
         Command::Harness(cli::HarnessArgs {
-            command: HarnessCommand::SessionStart | HarnessCommand::Cleanup
+            command: HarnessCommand::SessionStart(_) | HarnessCommand::Cleanup(_)
         })
     )
 }

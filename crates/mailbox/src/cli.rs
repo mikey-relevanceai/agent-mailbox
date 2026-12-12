@@ -12,15 +12,17 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
-use mailbox::doctor::{Reachability, WakeVerdict};
+use mailbox::codex_threads::CodexThreads;
+use mailbox::doctor::{DaemonVerdict, FleetReport, Reachability, SessionReport, WakeVerdict};
 use mailbox::storage::{SessionId, StorageConfig, SubscribeKind};
 use mailbox::watch::PushWakes;
 use mailbox_harness::hook::HookInput;
 use mailbox_protocol::{
-    AdapterId, GithubLogin, GithubPr, GithubRepo, RequestRoute, ReviewRequestFilters, SlackFilter,
-    SlackFilters, SlackWatch, Subject, Topic, inbox_topic, stub_topic,
+    AdapterId, CodexThreadId, GithubLogin, GithubPr, GithubRepo, Harness, RequestRoute,
+    ReviewRequestFilters, SlackFilter, SlackFilters, SlackWatch, Subject, Topic, inbox_topic,
+    stub_topic,
 };
 
 use crate::client;
@@ -111,12 +113,11 @@ pub enum Command {
     Topics(TopicsArgs),
     /// Look back through mail you have already read, without consuming anything.
     History(HistoryArgs),
-    /// Actively prove which sessions can be woken right now, by bumping each
-    /// sentinel and requiring the wake hook to answer.
+    /// Report which Claude Code and Codex sessions can be woken right now, and why the
+    /// others cannot. Works with no daemon.
     Doctor(DoctorArgs),
-    /// Claude Code hook handlers and setup (session-start / wake / turn-end /
-    /// turn-start / cleanup / install-hooks / install-skills). The harness owns the
-    /// wake loop so the agent never re-arms.
+    /// Claude Code and Codex hook handlers and setup (session-start / cleanup /
+    /// install-hooks / install-skills / install-inbound).
     Harness(HarnessArgs),
 }
 
@@ -136,22 +137,38 @@ pub enum Command {
 /// session to PROBE, not an identity to act as.
 const ENV_CLAUDE_SESSION: &str = "CLAUDE_CODE_SESSION_ID";
 
+/// Codex's equivalent: the thread id of the session that ran the command (ADR-0038).
+const ENV_CODEX_THREAD: &str = "CODEX_THREAD_ID";
+
+/// Why the environment does not say which session is calling.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum IdentityError {
+    /// One agent was started from inside the other, so it inherited a variable that is
+    /// not its own, and nothing in the environment says which.
+    #[error(
+        "both {ENV_CLAUDE_SESSION} and {ENV_CODEX_THREAD} are set, so it is ambiguous which \
+         session is calling, and the wrong one would read that session's mail. Drop the \
+         one that is not you: run `env -u {ENV_CLAUDE_SESSION} mailbox ...` if you are \
+         Codex, or `env -u {ENV_CODEX_THREAD} mailbox ...` if you are Claude Code"
+    )]
+    Ambiguous,
+    #[error("{ENV_CODEX_THREAD}: {0}")]
+    CodexThread(#[from] mailbox_protocol::InvalidCodexThreadId),
+}
+
 /// Resolve the calling session's own id from the environment, branding it into a
 /// [`SessionId`] once here at the edge (parse, don't validate), or fail with a message
 /// naming where it looked.
-///
-/// An empty or whitespace-only value names no session, so it is treated as absent
-/// rather than binding a phantom session id.
 fn resolve_session() -> anyhow::Result<SessionId> {
-    resolve_session_optional().context(
-        "no session id: this command must run inside a Claude Code session, which sets \
-         CLAUDE_CODE_SESSION_ID. To run it by hand, set that variable yourself \
-         (CLAUDE_CODE_SESSION_ID=<id> mailbox ...)",
+    resolve_session_optional()?.context(
+        "no session id: this command must run inside a Claude Code or Codex session, which \
+         sets CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID. To run it by hand, set that \
+         variable yourself (CLAUDE_CODE_SESSION_ID=<id> mailbox ...)",
     )
 }
 
 /// Resolve the calling session if the environment names one, WITHOUT failing when
-/// it does not.
+/// it does not. It still fails when the environment names two.
 ///
 /// For the commands where a session buys an extra, not the answer. `send` uses it to
 /// stamp a reply address; `agents` uses it to mark which row is the caller; `status`
@@ -161,16 +178,26 @@ fn resolve_session() -> anyhow::Result<SessionId> {
 /// for the sake of a field that command does not need. Commands that genuinely are
 /// about the caller (`read`, `subscribe`, `unsubscribe`, `watch`, `unwatch`) use
 /// [`resolve_session_or_fail`] instead, because "whose?" is their whole content.
-fn resolve_session_optional() -> Option<SessionId> {
-    session_from_env_value(&std::env::var(ENV_CLAUDE_SESSION).unwrap_or_default())
+fn resolve_session_optional() -> Result<Option<SessionId>, IdentityError> {
+    session_from_env_values(
+        &std::env::var(ENV_CLAUDE_SESSION).unwrap_or_default(),
+        &std::env::var(ENV_CODEX_THREAD).unwrap_or_default(),
+    )
 }
 
-/// The identity rule itself, as a pure function of the raw env value so it is
+/// The identity rule itself, as a pure function of the raw env values so it is
 /// unit-testable without mutating process env. An empty or whitespace-only value
 /// names NO session — it must never bind a phantom empty session id.
-fn session_from_env_value(raw: &str) -> Option<SessionId> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| SessionId::new(trimmed))
+fn session_from_env_values(
+    claude_session: &str,
+    codex_thread: &str,
+) -> Result<Option<SessionId>, IdentityError> {
+    match (claude_session.trim(), codex_thread.trim()) {
+        ("", "") => Ok(None),
+        (claude, "") => Ok(Some(SessionId::new(claude))),
+        ("", codex) => Ok(Some(SessionId::codex(&CodexThreadId::parse(codex)?))),
+        _ => Err(IdentityError::Ambiguous),
+    }
 }
 
 /// Wrap a raw session label into a [`SessionId`]. Infallible — the harness owns
@@ -235,7 +262,7 @@ fn parse_lookback(raw: &str) -> Result<Duration, String> {
         .ok_or_else(|| format!("{text:?} is too long a lookback to be meaningful"))
 }
 
-/// The `harness` command group: Claude Code hook targets.
+/// The `harness` command group: Claude Code and Codex hook targets, and setup.
 #[derive(Args, Debug)]
 pub struct HarnessArgs {
     #[command(subcommand)]
@@ -247,25 +274,40 @@ pub enum HarnessCommand {
     /// SessionStart hook: register this session's always-on agent inbox so peers can
     /// address it (ADR-0007), then resume the watches its last SessionEnd suspended
     /// (ADR-0026). Exits 0 always; it can never wake the session.
-    SessionStart,
+    SessionStart(HookArgs),
     /// SessionEnd hook: suspend this session's interests/subscriptions, so no poller
     /// outlives the session that wanted it; a resume of the same id restores them.
-    Cleanup,
-    /// Merge the hooks into the Claude Code settings.json (and print the snippet).
+    Cleanup(HookArgs),
+    /// Merge the hooks into the Claude Code settings.json, or with `--codex` into
+    /// Codex's hooks.json (and print the snippet).
     InstallHooks(InstallHooksArgs),
-    /// Install the embedded agent-mailbox skill into the Claude Code skills dir.
+    /// Install the embedded agent-mailbox skill into the Claude Code skills dir, or with
+    /// `--codex` into the one Codex reads.
     InstallSkills(InstallSkillsArgs),
     /// Let a bypassPermissions session RECEIVE mailbox wakes on its inbox socket, by
     /// setting `crossSessionInbound: "accept"` (ADR-0020). Opt-in, never implicit.
     InstallInbound(InstallInboundArgs),
 }
 
+/// Arguments to the hook handlers.
+#[derive(Args, Debug)]
+pub struct HookArgs {
+    /// The hook was fired by Codex, not Claude Code (ADR-0038).
+    #[arg(long)]
+    pub codex: bool,
+}
+
 #[derive(Args, Debug)]
 pub struct InstallHooksArgs {
+    /// Install Codex's hooks instead: into `$CODEX_HOME/hooks.json` (`~/.codex` when
+    /// unset), created if missing. Codex asks you to review them once before they run.
+    #[arg(long)]
+    pub codex: bool,
     /// settings.json to merge the snippet into, created if missing. Defaults to
     /// `~/.claude/settings.json` (home from `AGENT_MAILBOX_HOME`, else `HOME`) IF
     /// that file exists — if it does not, the snippet is only printed. Unrelated
     /// settings and foreign hooks are always preserved; a re-run does not duplicate.
+    /// With `--codex`, the hooks.json to use.
     #[arg(long)]
     pub settings: Option<std::path::PathBuf>,
     /// Absolute path to the `mailbox` binary the hooks invoke. Defaults to this
@@ -292,6 +334,9 @@ pub struct InstallInboundArgs {
 
 #[derive(Args, Debug)]
 pub struct InstallSkillsArgs {
+    /// Install where Codex reads skills instead: `~/.agents/skills`.
+    #[arg(long)]
+    pub codex: bool,
     /// Directory to install the skill(s) into. Defaults to `~/.claude/skills`
     /// (home from `AGENT_MAILBOX_HOME`, else `HOME`). Each skill lands at
     /// `<skills-dir>/<name>/SKILL.md`; nothing else is touched.
@@ -655,9 +700,7 @@ pub async fn run(format: OutputFormat, command: Command) -> anyhow::Result<ExitC
         Command::Agents => run_agents(format).await,
         Command::Topics(args) => run_topics(format, args).await,
         Command::History(args) => run_history(format, args).await,
-        // `doctor` is dispatched synchronously by `main` (it is socket-free and
-        // read-only) and never reaches here.
-        Command::Doctor(_) => unreachable!("doctor is handled synchronously in main"),
+        Command::Doctor(args) => run_doctor(format, args).await,
         Command::Harness(args) => run_harness(format, args).await,
     }
 }
@@ -693,7 +736,7 @@ async fn run_subscribe(format: OutputFormat, args: TopicArgs) -> anyhow::Result<
     request(
         format,
         Request::Subscribe {
-            session: resolve_wakeable_session_or_fail(format)?,
+            session: resolve_wakeable_session_or_fail(format).await?,
             topic,
             // An explicit `mailbox subscribe` from a live turn: unguarded, and it
             // clears any tombstone (proof-of-life, ADR-0007). Only the automatic
@@ -740,7 +783,7 @@ async fn run_read(format: OutputFormat, args: ReadArgs) -> anyhow::Result<ExitCo
 /// of the socket gets the same answer and not just this one.
 async fn run_history(format: OutputFormat, args: HistoryArgs) -> anyhow::Result<ExitCode> {
     let topic = args.topic.as_deref().map(parse_topic).transpose()?;
-    let session = resolve_session_optional();
+    let session = resolve_session_optional_or_fail(format)?;
     // The daemon's refusal is deliberately client-neutral — other socket clients
     // have no `--topic` flag — so the remedy is attached here, the one client that
     // knows what its flag is called. The rule itself still lives daemon-side.
@@ -765,7 +808,7 @@ async fn run_history(format: OutputFormat, args: HistoryArgs) -> anyhow::Result<
     )
     .await;
     if unscoped {
-        outcome.context("pass --topic <topic>, or run this from a Claude Code session")
+        outcome.context("pass --topic <topic>, or run this from a Claude Code or Codex session")
     } else {
         outcome
     }
@@ -781,14 +824,14 @@ async fn run_history(format: OutputFormat, args: HistoryArgs) -> anyhow::Result<
 /// human poking an agent is a workflow this bridge exists to support, so the message
 /// goes with no `from` and the sender is told that on stderr.
 async fn run_send(format: OutputFormat, args: SendArgs) -> anyhow::Result<ExitCode> {
-    let from = resolve_session_optional();
+    let from = resolve_session_optional_or_fail(format)?;
     let to = parse_send_target(&args.target)?;
     let body = send_body(args.text, args.body)?;
     if from.is_none() {
         // stderr in BOTH modes: `--json` stdout is a machine contract, and in human
         // mode this is a caveat about the send, not its result.
         eprintln!(
-            "note: no CLAUDE_CODE_SESSION_ID, so this message carries no `from` and \
+            "note: no session id in the environment, so this message carries no `from` and \
              {} cannot reply to it. That is normal when a human pokes an agent from a \
              terminal — say who you are in the text if you want an answer.",
             to.as_str()
@@ -870,7 +913,7 @@ async fn run_agents(format: OutputFormat) -> anyhow::Result<ExitCode> {
     request(
         format,
         Request::Agents {
-            session: resolve_session_optional(),
+            session: resolve_session_optional_or_fail(format)?,
         },
     )
     .await
@@ -889,7 +932,7 @@ async fn run_topics(format: OutputFormat, args: TopicsArgs) -> anyhow::Result<Ex
 async fn run_watch(format: OutputFormat, args: WatchArgs) -> anyhow::Result<ExitCode> {
     let req = match args.target {
         WatchTargetCmd::GithubPr(gh) => Request::Watch {
-            session: resolve_wakeable_session_or_fail(format)?,
+            session: resolve_wakeable_session_or_fail(format).await?,
             target: parse_pr_spec(&gh.spec)?,
             interval_secs: gh.interval,
             pushes: if gh.push {
@@ -899,7 +942,7 @@ async fn run_watch(format: OutputFormat, args: WatchArgs) -> anyhow::Result<Exit
             },
         },
         WatchTargetCmd::Stub(stub) => Request::WatchStub {
-            session: resolve_wakeable_session_or_fail(format)?,
+            session: resolve_wakeable_session_or_fail(format).await?,
             // Validate the label at the edge (same as the daemon) so a bad label
             // is a clean local error, not a round-trip.
             label: parse_stub_label(&stub.label)?,
@@ -907,23 +950,23 @@ async fn run_watch(format: OutputFormat, args: WatchArgs) -> anyhow::Result<Exit
             count: stub.count,
         },
         WatchTargetCmd::SlackChannel(args) => Request::WatchSlack {
-            session: resolve_wakeable_session_or_fail(format)?,
+            session: resolve_wakeable_session_or_fail(format).await?,
             target: parse_slack_channel(&args.channel)?,
             interval_secs: args.interval,
             skip: args.skip.into_filters(),
         },
         WatchTargetCmd::SlackThread(args) => Request::WatchSlack {
-            session: resolve_wakeable_session_or_fail(format)?,
+            session: resolve_wakeable_session_or_fail(format).await?,
             target: parse_slack_thread(&args.thread)?,
             interval_secs: args.interval,
             skip: args.skip.into_filters(),
         },
         WatchTargetCmd::SlackBot(args) => Request::WatchSlackBot {
-            session: resolve_wakeable_session_or_fail(format)?,
+            session: resolve_wakeable_session_or_fail(format).await?,
             skip: args.skip.into_filters(),
         },
         WatchTargetCmd::GithubReviewRequests(args) => Request::WatchReviewRequests {
-            session: resolve_wakeable_session_or_fail(format)?,
+            session: resolve_wakeable_session_or_fail(format).await?,
             filters: args.filters(),
             login: args.login,
             interval_secs: args.interval,
@@ -983,7 +1026,7 @@ async fn run_unwatch(format: OutputFormat, args: UnwatchArgs) -> anyhow::Result<
 /// failure — most of what `status` reports is genuinely missing, and exiting 0 would
 /// report "fine" for a command whose primary content is absent.
 async fn run_status(format: OutputFormat) -> anyhow::Result<ExitCode> {
-    let session = resolve_session_optional();
+    let session = resolve_session_optional_or_fail(format)?;
     let request = Request::Status {
         session: session.clone(),
     };
@@ -1006,16 +1049,17 @@ async fn run_status(format: OutputFormat) -> anyhow::Result<ExitCode> {
     let report = expect_status(&response).map_err(|message| fail(format, message))?;
 
     // Read ONCE, here, and handed to whichever renderer runs: the two output formats of
-    // one command must not source the same fact from two places. It is read locally
-    // rather than asked of the daemon because a session that cannot be woken must learn
-    // so even when the bridge is the broken thing.
+    // one command must not source the same fact from two places.
     //
     // Keyed on the session WE resolved, not the one the daemon echoed: `wake_line`'s
     // reasoning ("`Gone` cannot be the caller — it is running this command") is only
     // sound for the caller's own id, and the bridge-down path keys it the same way.
     // `None` when nobody ran this as a session: there is then no "me" to wake, and a
     // verdict about nobody is not one of the answers `WakeVerdict` can honestly give.
-    let wake = session.as_ref().map(mailbox::doctor::wake_verdict);
+    let wake = match &session {
+        Some(session) => Some(wake_verdict(&config, session).await),
+        None => None,
+    };
 
     if format.is_json() {
         println!(
@@ -1081,10 +1125,8 @@ fn wake_line(wake: WakeVerdict) -> String {
     let label = wake.label();
     match wake {
         WakeVerdict::Known(Reachability::Reachable) => label.to_string(),
-        WakeVerdict::Known(Reachability::NoInbox) => {
-            format!("{label} — {}", mailbox::doctor::NO_INBOX_REMEDY)
-        }
-        // Not a fault and not alarming: a harness that is not Claude Code looks exactly
+        WakeVerdict::Known(Reachability::Fault(fault)) => format!("{label} — {}", fault.remedy()),
+        // Not a fault and not alarming: a harness we do not support looks exactly
         // like this, and so does a Claude Code too old to register itself.
         WakeVerdict::Known(Reachability::Unregistered) => {
             format!("{label} — Claude Code has no record of this session")
@@ -1096,7 +1138,7 @@ fn wake_line(wake: WakeVerdict) -> String {
             format!("{label} — no live process for this session")
         }
         WakeVerdict::Unknown => format!(
-            "{label} — could not read Claude Code's session registry, which is not \
+            "{label} — could not read this session's state from its harness, which is not \
              evidence either way"
         ),
     }
@@ -1333,6 +1375,11 @@ fn resolve_session_or_fail(format: OutputFormat) -> anyhow::Result<SessionId> {
     resolve_session().map_err(|err| fail(format, &format!("{err:#}")))
 }
 
+/// [`resolve_session_optional`] under the same `--json` contract.
+fn resolve_session_optional_or_fail(format: OutputFormat) -> anyhow::Result<Option<SessionId>> {
+    resolve_session_optional().map_err(|err| fail(format, &err.to_string()))
+}
+
 /// Resolve the calling session AND refuse if nothing could ever wake it (ADR-0021).
 ///
 /// # Why this refuses rather than warning
@@ -1353,35 +1400,68 @@ fn resolve_session_or_fail(format: OutputFormat) -> anyhow::Result<SessionId> {
 ///
 /// # One definition of "wakeable", matched exhaustively
 ///
-/// The verdict comes from [`mailbox::doctor::wake_verdict`], which is
-/// [`mailbox::doctor::reachability_of`] — the same function `doctor` reports from and
-/// `status` prints. This used to be a hand-rolled `if`-chain here with a subtly
+/// The verdict comes from [`wake_verdict`], as `status`'s does, and its answer is the
+/// one `doctor` reports. This used to be a hand-rolled `if`-chain here with a subtly
 /// different state space, which meant a change to one did not reach the other and the
 /// compiler could not say so. Now a new [`Reachability`] variant breaks compilation in
 /// every place that decides something.
-fn resolve_wakeable_session_or_fail(format: OutputFormat) -> anyhow::Result<SessionId> {
+async fn resolve_wakeable_session_or_fail(format: OutputFormat) -> anyhow::Result<SessionId> {
     let session = resolve_session_or_fail(format)?;
+    let config = StorageConfig::from_env().context("resolving storage path")?;
 
-    match mailbox::doctor::wake_verdict(&session) {
-        // A registry we cannot read is not evidence of anything, so it must not produce
-        // a refusal.
-        WakeVerdict::Unknown => Ok(session),
-        // Refuse ONLY on unambiguous evidence: Claude Code knows this session and gave
-        // it no socket. `Unregistered` may be a harness that is not Claude Code, and
-        // `Gone` cannot be the caller (it is running this command).
-        WakeVerdict::Known(Reachability::NoInbox) => Err(fail(
-            format,
-            &format!(
-                "{} has no Claude Code inbox socket, so nothing can wake it — subscribing \
-                 would leave you waiting on mail you would never be told about.\n{}",
-                session.as_str(),
-                mailbox::doctor::NO_INBOX_REMEDY
-            ),
-        )),
+    let cannot = match wake_verdict(&config, &session).await {
+        // State we cannot read is not evidence of anything, so it must not produce a
+        // refusal.
+        WakeVerdict::Unknown => return Ok(session),
+        WakeVerdict::Known(Reachability::Fault(fault)) => fault.remedy(),
+        WakeVerdict::Known(Reachability::Gone) if session.harness() != Harness::ClaudeCode => {
+            "No running Codex process has this thread open, and the bridge wakes only a \
+             thread that is open."
+        }
+        // `Unregistered` may be a harness we do not support, and a `Gone` Claude Code
+        // session cannot be the caller (it is running this command).
         WakeVerdict::Known(
             Reachability::Reachable | Reachability::Unregistered | Reachability::Gone,
-        ) => Ok(session),
+        ) => return Ok(session),
+    };
+    Err(fail(
+        format,
+        &format!(
+            "nothing can wake {} — subscribing would leave you waiting on mail you would \
+             never be told about.\n{cannot}",
+            session.as_str(),
+        ),
+    ))
+}
+
+/// `doctor` asks too, and it has to answer when the daemon is the thing that is stuck.
+const CHECK_WAKE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Whether `session` can be woken. For a Codex session the daemon is asked too, because
+/// it is the daemon's environment that decides (ADR-0038).
+async fn wake_verdict(config: &StorageConfig, session: &SessionId) -> WakeVerdict {
+    let local = mailbox::doctor::wake_verdict(session);
+    if session.harness() == Harness::ClaudeCode {
+        return local;
     }
+    let request = Request::CheckWake {
+        session: session.clone(),
+    };
+    let socket = config.socket_path();
+    let asked = tokio::time::timeout(CHECK_WAKE_TIMEOUT, client::send(&socket, &request));
+    let daemon = match asked.await {
+        Ok(Ok(Response::WakeChecked { verdict })) => DaemonVerdict::Answered(verdict),
+        Ok(Ok(_)) => DaemonVerdict::PredatesCodex,
+        Ok(Err(error)) => {
+            debug!(%error, "could not ask the bridge whether it can wake this session");
+            DaemonVerdict::Unreachable
+        }
+        Err(_elapsed) => {
+            debug!("the bridge did not say in time whether it can wake this session");
+            DaemonVerdict::Unreachable
+        }
+    };
+    local.confirmed_by(daemon)
 }
 
 /// A short "what was being attempted" label for a failed request, for the stderr
@@ -1463,6 +1543,7 @@ fn request_context(request: &Request) -> String {
         },
         Request::EndSession { session } => format!("ending session {}", session.as_str()),
         Request::ResumeSession { session } => format!("resuming session {}", session.as_str()),
+        Request::CheckWake { session } => format!("checking {} can be woken", session.as_str()),
     }
 }
 
@@ -1578,6 +1659,7 @@ fn render_human(response: &Response) {
             "ended session (subscriptions dropped={subscriptions_dropped}, interests dropped={interests_dropped}, adapters stopped={adapters_stopped})"
         ),
         Response::SessionResumed { outcome } => println!("{}", describe_resume(outcome)),
+        Response::WakeChecked { verdict } => println!("wake: {}", wake_line(*verdict)),
         // Error is handled before rendering; nothing to print here.
         Response::Error { message } => eprintln!("error: {message}"),
     }
@@ -1745,7 +1827,7 @@ fn render_session_line(session: Option<&SessionStatus>) {
 /// What a caller that is not a session is told instead of an id: which parts of the
 /// report are missing, and that this is normal rather than a failure. A human at a
 /// terminal has no session id and no business inventing one.
-const NO_SESSION_LINE: &str = "session: none (no CLAUDE_CODE_SESSION_ID — wake, inbox, \
+const NO_SESSION_LINE: &str = "session: none (no CLAUDE_CODE_SESSION_ID or CODEX_THREAD_ID — wake, inbox, \
                                subscriptions and unread are per-session, so this is the \
                                bridge's half only)";
 
@@ -1966,8 +2048,8 @@ fn parse_slack_thread(raw: &str) -> anyhow::Result<SlackWatch> {
 /// commands touch no bridge.
 async fn run_harness(format: OutputFormat, args: HarnessArgs) -> anyhow::Result<ExitCode> {
     match args.command {
-        HarnessCommand::SessionStart => run_harness_session_start().await,
-        HarnessCommand::Cleanup => run_harness_cleanup().await,
+        HarnessCommand::SessionStart(args) => run_harness_session_start(args).await,
+        HarnessCommand::Cleanup(args) => run_harness_cleanup(args).await,
         HarnessCommand::InstallHooks(args) => run_harness_install(format, args),
         HarnessCommand::InstallSkills(args) => run_harness_install_skills(format, args),
         HarnessCommand::InstallInbound(args) => run_harness_install_inbound(format, args),
@@ -2006,16 +2088,30 @@ async fn run_harness(format: OutputFormat, args: HarnessArgs) -> anyhow::Result<
 ///
 /// **Fail-open, and never a wake.** A down bridge skips the registration and still
 /// exits 0; there is no exit-2 anywhere on this path.
-async fn run_harness_session_start() -> anyhow::Result<ExitCode> {
+async fn run_harness_session_start(args: HookArgs) -> anyhow::Result<ExitCode> {
     let config =
         StorageConfig::from_env().context("resolving storage path for harness session-start")?;
-    let session = HookInput::from_reader(std::io::stdin().lock())
-        .context("reading the SessionStart hook payload from stdin")?
-        .session_id;
+    let session = hook_session("SessionStart", &args)?;
 
     register_inbox(&config, &session, "session-start").await;
     resume_watches(&config, &session).await;
     Ok(ExitCode::SUCCESS)
+}
+
+/// The session a hook fired for, from the payload on stdin.
+///
+/// Both harnesses send a bare UUID, so only the flag our own installer wrote says which
+/// harness it belongs to.
+fn hook_session(event: &str, args: &HookArgs) -> anyhow::Result<SessionId> {
+    let session = HookInput::from_reader(std::io::stdin().lock())
+        .with_context(|| format!("reading the {event} hook payload from stdin"))?
+        .session_id;
+    if !args.codex {
+        return Ok(session);
+    }
+    let thread = CodexThreadId::parse(session.as_str())
+        .with_context(|| format!("reading the thread id in Codex's {event} hook payload"))?;
+    Ok(SessionId::codex(&thread))
 }
 
 /// Ask the bridge to resume `session`'s suspended watches (ADR-0026). Best-effort
@@ -2179,11 +2275,9 @@ async fn register_inbox(config: &StorageConfig, session: &SessionId, source: &'s
 /// the card-08 TTL sweeper is the ultimate backstop: an un-torn-down interest
 /// ages out via its `last_seen` (exactly the hard-died-session case it exists for)
 /// — so we log and exit 0 rather than build a durable pending-end queue for MVP.
-async fn run_harness_cleanup() -> anyhow::Result<ExitCode> {
+async fn run_harness_cleanup(args: HookArgs) -> anyhow::Result<ExitCode> {
     let config = StorageConfig::from_env().context("resolving storage path for harness cleanup")?;
-    let session = HookInput::from_reader(std::io::stdin().lock())
-        .context("reading the SessionEnd hook payload from stdin")?
-        .session_id;
+    let session = hook_session("SessionEnd", &args)?;
 
     end_session_with_retry(&config, &session).await;
     Ok(ExitCode::SUCCESS)
@@ -2242,6 +2336,11 @@ async fn end_session_with_retry(config: &StorageConfig, session: &SessionId) {
     }
 }
 
+/// What the user still has to do after `install-hooks --codex`.
+const CODEX_TRUST_STEP: &str = "Codex runs a new hook only after you approve it. The next \
+     time it starts it says \"Hooks need review\": review them and trust the two \
+     agent-mailbox ones. Until then Codex skips them, and the session cannot be messaged.";
+
 /// `install-hooks`: validate the timing, then merge the snippet into the Claude
 /// Code settings file — `--settings <path>` if given, else `~/.claude/settings.json`
 /// **when it exists** — and always print the snippet too.
@@ -2265,10 +2364,20 @@ fn run_harness_install(format: OutputFormat, args: InstallHooksArgs) -> anyhow::
         None => mailbox_harness::install::default_mailbox_bin(std::env::current_exe()),
     };
     let spec = mailbox_harness::install::HookInstallSpec { mailbox_bin };
-    let snippet = mailbox_harness::install::hooks_snippet(&spec);
-
     // Resolve the destination ONCE (env at this edge; the decision itself is pure).
-    let target = mailbox_harness::install::settings_target(args.settings);
+    let (harness, snippet, target) = if args.codex {
+        (
+            "Codex",
+            mailbox_harness::install::codex_hooks_snippet(&spec),
+            mailbox_harness::install::codex_hooks_target(args.settings),
+        )
+    } else {
+        (
+            "Claude Code",
+            mailbox_harness::install::hooks_snippet(&spec),
+            mailbox_harness::install::settings_target(args.settings),
+        )
+    };
 
     // Emit the snippet BEFORE attempting the merge. It does not depend on the merge,
     // and a failed merge is precisely when the user needs it: hand-installation is
@@ -2297,23 +2406,31 @@ fn run_harness_install(format: OutputFormat, args: InstallHooksArgs) -> anyhow::
                     )
                 })?;
             note(format, &merged_note(&report));
+            if args.codex {
+                eprintln!("{CODEX_TRUST_STEP}");
+            }
         }
         SettingsTarget::NoDefault {
             looked_at: Some(path),
         } => note(
             format,
             &format!(
-                "no Claude Code settings found at {}; printed the snippet instead — pass --settings <path> to create one",
+                "no {harness} settings found at {}; printed the snippet instead — pass --settings <path> to create one",
                 path.display()
             ),
         ),
         SettingsTarget::NoDefault { looked_at: None } => note(
             format,
-            "no home to resolve Claude Code settings under (neither AGENT_MAILBOX_HOME nor HOME is set, or it is not absolute); printed the snippet instead — pass --settings <path> to choose one",
+            &format!(
+                "no home to resolve {harness} settings under (neither AGENT_MAILBOX_HOME nor HOME is set, or it is not absolute); printed the snippet instead — pass --settings <path> to choose one"
+            ),
         ),
     }
 
-    eprintln!("next: run `mailbox harness install-skills` to install the agent-mailbox skill");
+    let flag = if args.codex { " --codex" } else { "" };
+    eprintln!(
+        "next: run `mailbox harness install-skills{flag}` to install the agent-mailbox skill"
+    );
     Ok(ExitCode::SUCCESS)
 }
 
@@ -2475,6 +2592,8 @@ fn run_harness_install_skills(
 ) -> anyhow::Result<ExitCode> {
     let skills_dir = match args.skills_dir {
         Some(dir) => dir,
+        None if args.codex => mailbox_harness::skills::codex_skills_dir()
+            .context("resolving Codex's skills directory")?,
         None => mailbox_harness::skills::default_skills_dir()
             .context("resolving the default skills directory")?,
     };
@@ -2482,7 +2601,8 @@ fn run_harness_install_skills(
     match mailbox_harness::skills::install_skills(&skills_dir) {
         Ok(report) => {
             render_skill_report(format, &report)?;
-            eprintln!("next: run `mailbox harness install-hooks` to wire the wake hooks");
+            let flag = if args.codex { " --codex" } else { "" };
+            eprintln!("next: run `mailbox harness install-hooks{flag}` to wire the wake hooks");
             Ok(ExitCode::SUCCESS)
         }
         Err(err) => {
@@ -2561,8 +2681,9 @@ fn render_skill_report(
 
 /// `doctor`: report which sessions can be woken, and which cannot.
 ///
-/// Socket-free and read-only, so it still answers when the daemon is the broken
-/// thing. It no longer *probes*: there is nothing to bump and nothing to wait for.
+/// Read-only, and it answers with no daemon, so it still works when the daemon is the
+/// broken thing. A daemon that is there is asked about Codex sessions, because it is the
+/// one that runs `codex` (ADR-0038). It no longer *probes*: there is nothing to bump and nothing to wait for.
 /// Reachability is now two readable facts — is the process alive, and did Claude Code
 /// bind it an inbox socket — so this is a read, not an experiment (ADR-0021).
 ///
@@ -2571,38 +2692,45 @@ fn render_skill_report(
 /// `doctor` now reports honestly on the session that invoked it.
 ///
 /// **Exits 1 if any session is a fault**, so a supervisor can gate on it.
-pub fn run_doctor(format: OutputFormat, args: &DoctorArgs) -> ExitCode {
-    let registry = match mailbox::claude_registry::ClaudeRegistry::open() {
-        Ok(registry) => registry,
-        Err(err) => {
-            eprintln!("mailbox doctor: {err}");
-            return ExitCode::FAILURE;
+///
+/// Codex sessions are reported too (ADR-0038). For those it asks the daemon when there
+/// is one, since the daemon's environment decides, and answers from its own otherwise.
+async fn run_doctor(format: OutputFormat, args: DoctorArgs) -> anyhow::Result<ExitCode> {
+    let (claude, codex) = match args.session {
+        Some(session) if session.harness() == Harness::ClaudeCode => {
+            (claude_report(Some(session))?, Vec::new())
+        }
+        Some(session) => (FleetReport::default(), vec![session]),
+        None => {
+            let codex: Vec<SessionId> = CodexThreads::open()
+                .threads()
+                .map(SessionId::codex)
+                .collect();
+            let claude = if !codex.is_empty() && claude_is_absent() {
+                FleetReport::default()
+            } else {
+                claude_report(None)?
+            };
+            (claude, codex)
         }
     };
 
-    let sessions = match &args.session {
-        Some(session) => vec![session.clone()],
-        None => mailbox::doctor::registered_sessions(&registry),
-    };
-    if sessions.is_empty() {
+    let mut report = claude;
+    let config = StorageConfig::from_env().context("resolving storage path")?;
+    for session in codex {
+        report.sessions.push(SessionReport {
+            verdict: wake_verdict(&config, &session).await,
+            name: None,
+            session,
+        });
+    }
+    if report.sessions.is_empty() {
         note(
             format,
-            "no Claude Code sessions are registered on this machine",
+            "no Claude Code or Codex sessions are registered on this machine",
         );
-        return ExitCode::SUCCESS;
+        return Ok(ExitCode::SUCCESS);
     }
-
-    // An unreadable sessions directory is UNKNOWN, not empty: reporting every session
-    // as `gone` would be a confident lie, which is the failure mode this command exists
-    // to end.
-    let Some(live) = mailbox::doctor::live_from(&registry) else {
-        eprintln!(
-            "mailbox doctor: could not read Claude Code's sessions directory, so no \
-             session's reachability can be determined"
-        );
-        return ExitCode::FAILURE;
-    };
-    let report = mailbox::doctor::report(&sessions, &registry, &live);
 
     if format.is_json() {
         println!("{}", doctor_json(&report));
@@ -2610,11 +2738,37 @@ pub fn run_doctor(format: OutputFormat, args: &DoctorArgs) -> ExitCode {
         render_doctor(&report, args.all);
     }
 
-    if report.has_fault() {
+    Ok(if report.has_fault() {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    })
+}
+
+/// Whether Claude Code has never run here, as opposed to being unreadable.
+fn claude_is_absent() -> bool {
+    mailbox::claude_registry::sessions_dir_from_env().is_ok_and(|dir| !dir.exists())
+}
+
+/// `doctor`'s report on one Claude Code session, or every registered one.
+fn claude_report(only: Option<SessionId>) -> anyhow::Result<FleetReport> {
+    let registry = mailbox::claude_registry::ClaudeRegistry::open()?;
+    let sessions = match only {
+        Some(session) => vec![session],
+        None => mailbox::doctor::registered_sessions(&registry),
+    };
+    if sessions.is_empty() {
+        return Ok(FleetReport::default());
     }
+
+    // An unreadable sessions directory is UNKNOWN, not empty: reporting every session
+    // as `gone` would be a confident lie, which is the failure mode this command exists
+    // to end.
+    let live = mailbox::doctor::live_from(&registry).context(
+        "could not read Claude Code's sessions directory, so no session's reachability \
+         can be determined",
+    )?;
+    Ok(mailbox::doctor::report(&sessions, &registry, &live))
 }
 
 /// Human output: one line per session, a count, and — ONCE — what to do about it.
@@ -2622,44 +2776,51 @@ pub fn run_doctor(format: OutputFormat, args: &DoctorArgs) -> ExitCode {
 /// The remedy is a footer rather than a per-row note on purpose. A fleet where the
 /// feature gate is off has every session in the same state, and repeating six lines of
 /// explanation twenty times buries the one line that says how many there are.
-fn render_doctor(report: &mailbox::doctor::FleetReport, show_all: bool) {
+fn render_doctor(report: &FleetReport, show_all: bool) {
     for entry in &report.sessions {
-        if !show_all && !entry.reachability.is_fault() {
+        if !show_all && entry.verdict.fault().is_none() {
             continue;
         }
         println!(
             "{:<10} {}  {}",
-            entry.reachability.label(),
+            entry.verdict.label(),
             entry.session.as_str(),
             entry.name.as_deref().unwrap_or("-")
         );
     }
-    println!(
+    let mut counts = format!(
         "{} session(s): {} reachable, {} cannot be woken, {} gone",
         report.sessions.len(),
         report.reachable(),
-        report.no_inbox(),
+        report.faults().count(),
         report.gone()
     );
-    // Having proved we are on the fault path, state the remedy outright rather than
-    // re-asking for it: an `Option` here could only ever go quiet, printing a fault
-    // with nothing to do about it.
-    if report.no_inbox() > 0 {
-        println!("\n{}", mailbox::doctor::NO_INBOX_REMEDY);
+    if report.unknown() > 0 {
+        counts.push_str(&format!(", {} unknown", report.unknown()));
+    }
+    println!("{counts}");
+    let mut remedies: Vec<&str> = Vec::new();
+    for fault in report.faults() {
+        if !remedies.contains(&fault.remedy()) {
+            remedies.push(fault.remedy());
+        }
+    }
+    for remedy in remedies {
+        println!("\n{remedy}");
     }
 }
 
 /// `--json`: the whole report, stable field names for a supervisor to gate on.
-fn doctor_json(report: &mailbox::doctor::FleetReport) -> String {
+fn doctor_json(report: &FleetReport) -> String {
     let sessions: Vec<serde_json::Value> = report
         .sessions
         .iter()
         .map(|entry| {
             serde_json::json!({
                 "session": entry.session.as_str(),
-                "reachability": entry.reachability.label(),
+                "reachability": entry.verdict,
                 "name": entry.name,
-                "fault": entry.reachability.is_fault(),
+                "fault": entry.verdict.fault().is_some(),
             })
         })
         .collect();
@@ -2669,6 +2830,8 @@ fn doctor_json(report: &mailbox::doctor::FleetReport) -> String {
         "reachable": report.reachable(),
         "no_inbox": report.no_inbox(),
         "gone": report.gone(),
+        "faults": report.faults().count(),
+        "unknown": report.unknown(),
     })
     .to_string()
 }
@@ -2681,6 +2844,7 @@ pub fn output_format(json: bool) -> OutputFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mailbox::doctor::WakeFault;
 
     fn app_posts() -> SlackFilters {
         SlackFilters::new(vec![
@@ -3033,13 +3197,18 @@ mod tests {
             "reachable"
         );
 
-        // Asserted whole rather than by prefix: a corruption in the middle of the
-        // remedy is as bad as a missing one, and the expected string is knowable here.
-        assert_eq!(
-            line(WakeVerdict::Known(Reachability::NoInbox)),
-            format!("no-inbox — {}", mailbox::doctor::NO_INBOX_REMEDY),
-            "the fault must carry its remedy, never a dangling dash"
-        );
+        for (fault, label) in [
+            (WakeFault::NoInbox, "no-inbox"),
+            (WakeFault::NoCodexBinary, "no-codex-binary"),
+            (WakeFault::OtherCodexHome, "other-codex-home"),
+            (WakeFault::OldBridge, "old-bridge"),
+        ] {
+            assert_eq!(
+                line(WakeVerdict::Known(Reachability::Fault(fault))),
+                format!("{label} — {}", fault.remedy()),
+                "a fault must carry its remedy, never a dangling dash"
+            );
+        }
 
         assert_eq!(
             line(WakeVerdict::Known(Reachability::Unregistered)),
@@ -3055,7 +3224,7 @@ mod tests {
 
         assert_eq!(
             line(WakeVerdict::Unknown),
-            "unknown — could not read Claude Code's session registry, which is not \
+            "unknown — could not read this session's state from its harness, which is not \
              evidence either way",
             "an unreadable registry is not evidence of a fault (ADR-0009)"
         );
@@ -3130,17 +3299,19 @@ mod tests {
         );
     }
 
+    const THREAD: &str = "01a2690f-d5c4-7953-abe8-3bb2fff475a0";
+
     #[test]
     fn a_session_id_comes_from_the_env_value_verbatim_but_trimmed() {
         assert_eq!(
-            session_from_env_value("from-claude-env"),
-            Some(SessionId::new("from-claude-env"))
+            session_from_env_values("from-claude-env", ""),
+            Ok(Some(SessionId::new("from-claude-env")))
         );
         // Trimmed for the same reason the value is validated at all: a shell can
         // hand us a trailing newline, and that is the same session.
         assert_eq!(
-            session_from_env_value("  real  "),
-            Some(SessionId::new("real"))
+            session_from_env_values("  real  ", ""),
+            Ok(Some(SessionId::new("real")))
         );
     }
 
@@ -3152,9 +3323,35 @@ mod tests {
     /// could not be woken on.
     #[test]
     fn an_empty_or_blank_session_env_value_names_nobody() {
-        assert_eq!(session_from_env_value(""), None);
-        assert_eq!(session_from_env_value("   "), None);
-        assert_eq!(session_from_env_value("\n"), None);
+        for blank in ["", "   ", "\n"] {
+            assert_eq!(session_from_env_values(blank, blank), Ok(None));
+        }
+    }
+
+    #[test]
+    fn a_codex_thread_id_names_that_codex_session() {
+        assert_eq!(
+            session_from_env_values("", &format!("{THREAD}\n")),
+            Ok(Some(SessionId::new(format!("codex-{THREAD}"))))
+        );
+        assert!(matches!(
+            session_from_env_values("", "not-a-thread"),
+            Err(IdentityError::CodexThread(_))
+        ));
+    }
+
+    /// An agent started from inside the other inherits its variable. Picking either one
+    /// would sometimes read, and so consume, the other session's mail.
+    #[test]
+    fn two_session_ids_are_refused_with_the_way_out() {
+        let refusal = session_from_env_values("claude-session", THREAD)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refusal.contains("env -u CLAUDE_CODE_SESSION_ID mailbox")
+                && refusal.contains("env -u CODEX_THREAD_ID mailbox"),
+            "{refusal}"
+        );
     }
 
     fn subject_args(subject: Option<&str>, link: Option<&str>) -> SubjectArgs {

@@ -19,6 +19,17 @@ pub const ENV_HOME: &str = "AGENT_MAILBOX_HOME";
 /// Claude Code's config directory under a home.
 pub const CLAUDE_DIR: &str = ".claude";
 
+/// Codex's own variable for its config directory.
+pub const ENV_CODEX_HOME: &str = "CODEX_HOME";
+
+/// Codex's config directory under a home, when [`ENV_CODEX_HOME`] is unset.
+pub const CODEX_DIR: &str = ".codex";
+
+/// Codex's config directory, or `None` when there is no home to find it under.
+pub fn codex_home() -> Option<PathBuf> {
+    env_path(ENV_CODEX_HOME).or_else(|| Some(harness_home()?.join(CODEX_DIR)))
+}
+
 /// The home the default Claude Code paths resolve under, or `None` when neither
 /// [`ENV_HOME`] nor `HOME` is set.
 ///

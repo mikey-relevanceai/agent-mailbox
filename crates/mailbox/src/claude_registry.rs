@@ -15,7 +15,7 @@
 //! ```
 //!
 //! That is the lookup the wake path needs: **session id → inbox socket**. It also
-//! publishes, first-hand, what [`crate::doctor::live_claude_sessions`] reconstructs
+//! publishes, first-hand, what [`crate::doctor::live_from`] reconstructs
 //! by scraping `ps` for `--session-id` / `--resume`.
 //!
 //! # This file is not evidence of liveness

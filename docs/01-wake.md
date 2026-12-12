@@ -9,6 +9,9 @@ inbox socket is the only wake wire) over
 [ADR-0020](adr/0020-peer-inbox-socket-is-the-wake-wire.md) (how that socket works),
 plus [ADR-0022](adr/0022-the-wake-carries-a-subject.md) (what the wake says).
 
+This page describes Claude Code. [Codex sessions](#codex-sessions) covers what differs
+for Codex.
+
 ## The whole mechanism
 
 ```text
@@ -172,8 +175,8 @@ can still hear us:
 
 ```
 $ mailbox subscribe github.pr.owner/repo#42
-mailbox: 983eae5f-… has no Claude Code inbox socket, so nothing can wake it —
-subscribing would leave you waiting on mail you would never be told about.
+mailbox: nothing can wake 983eae5f-… — subscribing would leave you waiting on mail you
+would never be told about.
 Claude Code bound this session no inbox socket… Restart the session.
 ```
 
@@ -259,9 +262,10 @@ The daemon logs its per-publish outcome at INFO:
 
 | Line | Means |
 |---|---|
-| `woke subscribers after publish` (`delivered` / `no_inbox` / `failed`) | how each subscriber fared |
+| `woke subscribers after publish` (`delivered` / `no_inbox` / `not_running` / `failed`) | how each subscriber fared |
 | `a subscriber has no Claude Code inbox socket, so it cannot be woken` | that session lost its socket after subscribing |
-| `could not deliver a subscriber's wake` | the socket refused the frame; the event is still durable |
+| `a subscriber's Codex session is not running, so it was not woken` | nobody has that thread open; the event is still durable |
+| `could not deliver a subscriber's wake` | the socket refused the frame, or `codex queue` failed (the line says how); the event is still durable |
 
 ## Checking how a wake renders
 
@@ -309,19 +313,62 @@ by ADR-0020 and deleted by ADR-0021 after being watched fail: a session whose
 the same writes. Everything on our side was correct and it was silently deaf anyway.
 See ADR-0021 for the full evidence.
 
-## Other harnesses
+## Codex sessions
 
-| Capability | Claude Code | Codex CLI |
+A Codex session is woken the same way in one hop, with a different last step
+([ADR-0038](adr/0038-codex-queue-is-the-codex-wake-wire.md)):
+
+```text
+publish → the daemon runs `codex queue --thread <id> --message <text>`
+        → the idle session takes a turn
+```
+
+| | Claude Code | Codex |
 |---|---|---|
-| Per-session inbox socket (external process → idle wake) | Yes, 2.1.226+ — feature-gated; forced on with `CLAUDE_CODE_HARBOR_KITE=1` | **No** |
-| Lifecycle hooks | Yes | [Yes](https://developers.openai.com/codex/hooks) |
-| Native external-event → idle wake | Yes, via the inbox socket | [Requested](https://github.com/openai/codex/issues/20312), not shipped |
+| Wake wire | the session's inbox socket | `codex queue`, run by the daemon |
+| Session id on the bus | the bare session id | `codex-<thread id>` |
+| A command learns who it is from | `CLAUDE_CODE_SESSION_ID` | `CODEX_THREAD_ID` |
+| "Is it running?" | the registry's pid, checked in the process table | a lock its process holds on `$CODEX_HOME/thread-writer-locks/<thread id>.lock` |
+| Mid-turn | read between tool calls | runs as its own turn afterwards |
+| In the pane | one collapsed line | the whole text, as if the user had typed it |
+| Registered at | session start | the session's **first turn** |
 
-Codex has no wake primitive, and never had one this project could use — its hooks have
-no `asyncRewake` and no `FileChanged`. agent-mailbox targets Claude Code; another
-harness needs its own primitive before it can be woken. Related:
-[monitor tool FR](https://github.com/openai/codex/issues/29922),
-[bg tasks don't wake parent](https://github.com/openai/codex/issues/15723).
+What Codex receives is the text above without the envelope, plus a last line saying that
+the user did not type it. Nothing else would tell the model so.
+
+**The daemon's environment decides.** It runs `codex`, so it has to find the binary and
+use the same `CODEX_HOME` as the session. `status`, `doctor`, `subscribe` and `watch`
+therefore ask the daemon about a Codex session. Three more verdicts are faults, and
+`subscribe` and `watch` refuse on each:
+
+| Verdict | Meaning | Fix |
+|---|---|---|
+| `no-codex-binary` | The daemon found no `codex` in `MAILBOX_CODEX_BIN`, on its `PATH`, or in `/opt/homebrew/bin`, `/usr/local/bin` or `~/.local/bin` | Set `MAILBOX_CODEX_BIN` for the daemon |
+| `other-codex-home` | The session is running and the daemon cannot see it | Start the daemon with the session's `CODEX_HOME` |
+| `old-bridge` | The running daemon is older than this feature | Restart it |
+
+They also refuse a `gone` Codex session. `codex queue` exits 0 for a session that has
+ended, so the daemon sends nothing unless the lock is held (or could not be read).
+
+**Check the lock without taking it.** Codex refuses to open a thread whose lock is
+taken, so a check that used `flock` could stop a session from starting.
+
+Things that will surprise you:
+
+- A session opened or resumed with no prompt cannot be messaged until its first turn.
+  Codex runs `SessionStart` then.
+- A thread can outlive its pane, and a wake then runs a turn nobody sees. Plain `codex`
+  can use a shared background server, which kept a thread for about a minute after
+  `/quit` (one observation, 0.166.0). After `/clear`, the old thread was still open.
+- A burst of N publishes during one turn costs N more turns.
+- A sandboxed Codex session (`workspace-write` or `read-only`) is woken, but its own
+  `mailbox` commands cannot reach the bridge's socket. `workspace-write` with
+  `sandbox_workspace_write.network_access=true` can.
+- If Claude Code starts Codex, or the reverse, the inner agent inherits the outer one's
+  session variable. `mailbox` then refuses to guess who is calling, and says which
+  variable to drop.
+
+Any other harness needs a primitive like these two before it can be woken.
 
 ## Sequence
 

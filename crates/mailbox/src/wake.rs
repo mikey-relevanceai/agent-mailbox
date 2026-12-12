@@ -1,4 +1,9 @@
-//! The wake path: telling an idle Claude Code session that mail has arrived.
+//! The wake path: telling an idle session that mail has arrived.
+//!
+//! What follows describes Claude Code. A Codex session is woken by `codex queue`
+//! instead ([`crate::codex_queue`], ADR-0038), under the same two rules: pointer, not
+//! payload, and nothing sent idly. [`Waker::wake_all`] picks the wire from the session
+//! id, so neither is a fallback for the other.
 //!
 //! # The whole mechanism, in one line
 //!
@@ -44,14 +49,18 @@
 
 use std::path::{Path, PathBuf};
 
-use tracing::{info, warn};
+use tokio::task::JoinSet;
+use tracing::{error, info, warn};
 
-use mailbox_protocol::Topic;
+use mailbox_protocol::{CodexThreadId, Harness, Topic};
 
 use crate::claude_registry::ClaudeRegistry;
+use crate::codex_queue::{CodexCli, CodexQueueError};
+use crate::codex_threads::CodexThreads;
+use crate::liveness::Liveness;
 use crate::peer::{self, PeerDeliveryError};
 use crate::reminder::Wake;
-use crate::storage::SessionDigest;
+use crate::storage::{SessionDigest, SessionId};
 
 /// How one session's wake ended.
 ///
@@ -60,7 +69,7 @@ use crate::storage::SessionDigest;
 /// to explain the outcome.
 #[derive(Debug)]
 pub enum WakeOutcome {
-    /// Delivered to the session's inbox socket. An idle session takes a turn.
+    /// Handed to the session's harness. An idle session takes a turn.
     Delivered,
 
     /// The session has no inbox socket, so it cannot be woken by anyone. Not an
@@ -77,18 +86,43 @@ pub enum WakeOutcome {
     /// aggregate an operator uses to tell a reachability regression from a quiet day.
     NothingUnread,
 
-    /// The socket was there and would not take the frame. The event stays durable and
-    /// surfaces on the session's next `read`.
-    Failed { error: PeerDeliveryError },
+    /// No process has this Codex session open. Nothing is sent: `codex queue` would
+    /// accept it and report success, and the message would cost a stale turn whenever
+    /// the session is next resumed.
+    NotRunning,
+
+    /// The harness would not take the message. The event stays durable and surfaces on
+    /// the session's next `read`.
+    Failed { error: WakeError },
 }
 
-/// The DAEMON side of wake: delivers a session's unread topic set to its inbox socket.
+/// Why a harness did not take a wake.
+#[derive(Debug, thiserror::Error)]
+pub enum WakeError {
+    #[error(transparent)]
+    Peer(#[from] PeerDeliveryError),
+    #[error(transparent)]
+    Codex(#[from] CodexQueueError),
+}
+
+/// How one publish's wakes ended, for its log line.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Tally {
+    delivered: usize,
+    no_inbox: usize,
+    not_running: usize,
+    failed: usize,
+    quiet: usize,
+}
+
+/// The DAEMON side of wake: delivers a session's unread topic set to its harness.
 ///
-/// Cheap to clone; it holds one directory path. It never opens the database — it is
+/// Cheap to clone; it holds two directory paths. It never opens the database — it is
 /// handed the sessions to wake and what they have unread.
 #[derive(Debug, Clone)]
 pub struct Waker {
     sessions_dir: PathBuf,
+    codex_home: Option<PathBuf>,
 }
 
 impl Waker {
@@ -106,10 +140,17 @@ impl Waker {
     pub fn new(sessions_dir: impl Into<PathBuf>) -> Self {
         Self {
             sessions_dir: sessions_dir.into(),
+            codex_home: None,
         }
     }
 
-    /// Deliver one session's wake.
+    /// Also wake the Codex sessions of `home`. Without one, waking a Codex session fails.
+    pub fn with_codex_home(mut self, home: Option<PathBuf>) -> Self {
+        self.codex_home = home;
+        self
+    }
+
+    /// Deliver one Claude Code session's wake.
     ///
     /// `socket` is that session's inbox socket if Claude Code bound one — see
     /// [`ClaudeRegistry::inbox_socket`]. Passing it in (rather than looking it up here)
@@ -128,74 +169,150 @@ impl Waker {
         };
         match peer::deliver(socket, &wake.render()) {
             Ok(()) => WakeOutcome::Delivered,
-            Err(error) => WakeOutcome::Failed { error },
+            Err(error) => WakeOutcome::Failed {
+                error: error.into(),
+            },
         }
     }
 
     /// Wake every session in `unread_by_session`, then log the aggregate outcome.
     ///
-    /// Reads Claude Code's session registry ONCE per publish and never caches it.
-    pub fn wake_all(&self, unread_by_session: &[SessionDigest], topic: &Topic) {
-        let registry = ClaudeRegistry::read_dir(&self.sessions_dir);
-        self.wake_all_with_registry(unread_by_session, topic, &registry);
-    }
-
-    /// The injectable core of [`Waker::wake_all`], taking the registry rather than
-    /// reading it, so the behaviour is testable against a fixture.
+    /// Reads each harness's session state ONCE per publish and never caches it.
     ///
     /// `topic` is the just-published topic, used only for the log line — what each
     /// session is *told* comes from its own digest, which is why a subscriber sitting
     /// on older mail elsewhere hears about that too. A failure for one session is
     /// logged and skipped — the event is already durable, so delivery must never fail
     /// a publish, and the other subscribers still get their wake.
-    pub fn wake_all_with_registry(
-        &self,
-        unread_by_session: &[SessionDigest],
-        topic: &Topic,
-        registry: &ClaudeRegistry,
-    ) {
-        let (mut delivered, mut no_inbox, mut failed, mut quiet) = (0usize, 0usize, 0usize, 0usize);
-
-        for mail in unread_by_session {
-            let session = mail.session();
-            match self.deliver(mail, registry.inbox_socket(session)) {
-                WakeOutcome::Delivered => delivered += 1,
-                // The ordinary no-op: this subscriber had nothing unread by the time we
-                // read it. Counted, never warned about.
-                WakeOutcome::NothingUnread => quiet += 1,
-                WakeOutcome::NoInbox => {
-                    no_inbox += 1;
-                    warn!(
-                        session = session.as_str(),
-                        "a subscriber has no Claude Code inbox socket, so it cannot be \
-                         woken; the mail is durable and surfaces on its next read"
-                    );
-                }
-                WakeOutcome::Failed { error } => {
-                    failed += 1;
-                    warn!(
-                        session = session.as_str(),
-                        error = %error,
-                        "could not deliver a subscriber's wake; it will not wake for this \
-                         event (the event is durable and surfaces on its next read)"
-                    );
-                }
-            }
-        }
-
+    pub async fn wake_all(&self, unread_by_session: &[SessionDigest], topic: &Topic) {
+        let tally = self.deliver_all(unread_by_session).await;
         // Log after the decision point: which topic drove the delivery, and how the
         // subscribers actually fared. Never the body.
         info!(
             topic = topic.as_str(),
-            delivered, no_inbox, failed, quiet, "woke subscribers after publish"
+            delivered = tally.delivered,
+            no_inbox = tally.no_inbox,
+            not_running = tally.not_running,
+            failed = tally.failed,
+            quiet = tally.quiet,
+            "woke subscribers after publish"
         );
+    }
+
+    async fn deliver_all(&self, unread_by_session: &[SessionDigest]) -> Tally {
+        let registry = ClaudeRegistry::read_dir(&self.sessions_dir);
+        let mut codex_threads = None;
+        // Codex wakes are processes, so they run side by side: one that hangs until its
+        // timeout must not hold up the rest.
+        let mut codex_wakes = JoinSet::new();
+        let mut tally = Tally::default();
+
+        for mail in unread_by_session {
+            let session = mail.session();
+            match session.harness() {
+                Harness::ClaudeCode => {
+                    tally.record(session, self.deliver(mail, registry.inbox_socket(session)));
+                }
+                Harness::Codex(thread) => {
+                    let threads = codex_threads.get_or_insert_with(|| self.codex_threads());
+                    let liveness = threads.liveness(&thread);
+                    let (mail, home) = (mail.clone(), self.codex_home.clone());
+                    codex_wakes.spawn(async move {
+                        let outcome = wake_codex(&mail, &thread, liveness, home.as_deref()).await;
+                        (mail.session().clone(), outcome)
+                    });
+                }
+            }
+        }
+        while let Some(wake) = codex_wakes.join_next().await {
+            match wake {
+                Ok((session, outcome)) => tally.record(&session, outcome),
+                Err(error) => {
+                    tally.failed += 1;
+                    error!(%error, "a Codex wake panicked; that session was not woken");
+                }
+            }
+        }
+        tally
+    }
+
+    fn codex_threads(&self) -> CodexThreads {
+        self.codex_home
+            .as_deref()
+            .map(CodexThreads::read_home)
+            .unwrap_or_default()
+    }
+}
+
+/// Wake one Codex session, unless it has nothing unread or is not running.
+///
+/// When it is unknown whether it is running, the wake is sent: a stale turn in a dead
+/// session is the cheaper mistake than a live one never told.
+async fn wake_codex(
+    mail: &SessionDigest,
+    thread: &CodexThreadId,
+    liveness: Liveness,
+    home: Option<&Path>,
+) -> WakeOutcome {
+    let Some(wake) = Wake::of(mail) else {
+        return WakeOutcome::NothingUnread;
+    };
+    if liveness == Liveness::NotLive {
+        return WakeOutcome::NotRunning;
+    }
+    let queued = match CodexCli::find(home) {
+        Ok(codex) => codex.queue(thread, &wake.render()).await,
+        Err(error) => Err(error),
+    };
+    match queued {
+        Ok(()) => WakeOutcome::Delivered,
+        Err(error) => WakeOutcome::Failed {
+            error: error.into(),
+        },
+    }
+}
+
+impl Tally {
+    /// Count `outcome`, and log it if the session should have been woken and was not.
+    fn record(&mut self, session: &SessionId, outcome: WakeOutcome) {
+        match outcome {
+            WakeOutcome::Delivered => self.delivered += 1,
+            // The ordinary no-op: this subscriber had nothing unread by the time we
+            // read it. Counted, never warned about.
+            WakeOutcome::NothingUnread => self.quiet += 1,
+            WakeOutcome::NoInbox => {
+                self.no_inbox += 1;
+                warn!(
+                    session = session.as_str(),
+                    "a subscriber has no Claude Code inbox socket, so it cannot be \
+                     woken; the mail is durable and surfaces on its next read"
+                );
+            }
+            WakeOutcome::NotRunning => {
+                self.not_running += 1;
+                warn!(
+                    session = session.as_str(),
+                    "a subscriber's Codex session is not running, so it was not woken; \
+                     the mail is durable and surfaces on its next read"
+                );
+            }
+            WakeOutcome::Failed { error } => {
+                self.failed += 1;
+                warn!(
+                    session = session.as_str(),
+                    error = %error,
+                    "could not deliver a subscriber's wake; it will not wake for this \
+                     event (the event is durable and surfaces on its next read)"
+                );
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{SessionId, TopicDigest};
+    use crate::storage::TopicDigest;
     use mailbox_protocol::Subject;
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;

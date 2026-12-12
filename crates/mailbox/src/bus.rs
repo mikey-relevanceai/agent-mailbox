@@ -255,7 +255,7 @@ impl Bus {
                 ),
             }
         }
-        waker.wake_all(&unread_by_session, topic);
+        waker.wake_all(&unread_by_session, topic).await;
     }
 
     /// Subscribe `session` to each of `topics`, baselining its delivery cursor to

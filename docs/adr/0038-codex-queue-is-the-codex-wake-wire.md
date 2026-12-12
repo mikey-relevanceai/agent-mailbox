@@ -1,0 +1,196 @@
+# ADR-0038: `codex queue` is the Codex wake wire
+
+- Status: Proposed
+- Date: 2026-12-12
+- Builds on: [ADR-0021](0021-delete-the-sentinel-fallback.md) (one wake wire, no
+  fallback), [ADR-0022](0022-the-wake-carries-a-subject.md) (pointer, not payload),
+  [ADR-0024](0024-status-reports-the-wake-verdict.md) (one wake verdict),
+  [ADR-0026](0026-suspend-watches-on-session-end.md) (suspend on end, restore on resume)
+- Supersedes: the "Codex has no wake" statements in ADR-0001 and ADR-0021
+
+## Context
+
+Arg Code runs Codex sessions beside Claude Code ones, and the bridge could not reach
+them. A message to a Codex session was refused, and a Codex session that subscribed to
+anything waited forever.
+
+Codex now has a command that does what Claude Code's inbox socket does:
+
+```bash
+codex queue --thread <thread id> --message <text>
+```
+
+It stores the text in Codex's own queue. The process that has the thread open starts a
+turn with it as soon as the session is idle.
+
+### What was measured
+
+All on 2026-12-12, on macOS, with an isolated `CODEX_HOME` and a local fake model
+provider. "Both" means Codex 0.166.0 and 0.177.3.
+
+| Question | Result |
+|---|---|
+| Does it wake an idle session? | Yes, both. The turn had started within 7 s of `mailbox send`; about 4 s in an earlier timing of `codex queue` alone |
+| How long does the command take? | 0.044 s (0.166.0), with launchd's `PATH`, no terminal and cwd `/` |
+| A send mid-turn? | Waits, then runs as its own turn, in order. The running turn is not interrupted. Tried while the model was replying (both) and during a tool call (0.166.0) |
+| A send to an **ended** session? | **Exits 0.** The message stays queued (0.166.0) |
+| A send to an unknown thread? | Exits 1, `no rollout found for thread id` (0.166.0) |
+| A 101st queued message? | Exits 1, `queue cannot contain more than 100 submissions` (0.166.0) |
+| What shows a session is running? | Its process holds a `flock` on `$CODEX_HOME/thread-writer-locks/<thread id>.lock`. A clean exit removes the file. `kill -9` leaves the file and drops the lock |
+| Can that lock be read without taking it? | On macOS, yes: `fcntl(F_GETLK)` reports it. It does not give the holder's pid |
+| What does a command run by Codex see? | `CODEX_THREAD_ID`. It also sees a `CLAUDE_CODE_SESSION_ID` that Codex itself inherited |
+| Which hooks fire? | `SessionStart` on the **first turn**, not at launch. `SessionEnd` on `/quit`. Both carry the thread id as `session_id` |
+| Can a sandboxed Codex reach the bridge? | Not by default: under `workspace-write` and `read-only` the socket connection fails. With `sandbox_workspace_write.network_access=true` it works (0.166.0). Hooks run outside the sandbox |
+
+## Decision
+
+### 1. The daemon wakes a Codex session by running `codex queue`
+
+The process that commits the event runs the command, as it writes the inbox socket for
+Claude Code. There is no hop between them and no second way to try. The session id says
+which wire to use, so neither wire is a fallback for the other.
+
+- The command gets 5 seconds. Then its whole process group is killed, because an npm
+  install's `codex` is a script that runs the real binary.
+- Codex wakes of one publish run side by side, so one that hangs does not delay the rest.
+- A missing binary, a non-zero exit and a timeout are each logged at `warn` with the
+  reason and counted as `failed`. The event is durable, so the session's next `read`
+  still returns it.
+
+`codex` is looked for in `MAILBOX_CODEX_BIN`, then `PATH`, then `/opt/homebrew/bin`,
+`/usr/local/bin` and `~/.local/bin`. The fixed places are there because launchd's `PATH`
+holds none of them. A set `MAILBOX_CODEX_BIN` that does not work is a fault, and nothing
+else is tried.
+
+### 2. A Codex session's id says it is Codex: `codex-<thread id>`
+
+Both harnesses identify sessions by a bare UUID, so an id alone does not say how to wake
+its owner. The bridge's id for a Codex session is therefore `codex-` and the thread id,
+and its inbox is `agent.codex-<thread id>`. `SessionId::harness()` parses it back, so
+nothing has to record a session's harness separately, and the database needs no change.
+
+The id is only ever built from something that is Codex's own:
+
+- The hooks pass `--codex`, which our installer writes, because the two payloads look
+  alike.
+- The CLI reads `CODEX_THREAD_ID`, next to `CLAUDE_CODE_SESSION_ID`.
+
+**When both variables are set, every command that uses the caller's identity is
+refused**, and the message says which one to drop. It happens when one agent starts the
+other. Guessing wrong would hand one session the other's mail, and `read` consumes it.
+
+`mailbox send <bare thread id>` is refused too, naming the `codex-` address if that
+session is registered. It is not rewritten, because a Claude Code session could have that
+UUID.
+
+### 3. A held lock is what "running" means
+
+The bridge asks the kernel whether the thread's lock is held. That is the same kind of
+evidence as the process table (ADR-0017): the kernel ends it when the process dies. The
+lock *file* proves nothing and is never used as evidence.
+
+The check must not take the lock, even for a moment. Codex refuses to open a thread whose
+lock is taken. So macOS uses `F_GETLK` and Linux reads `/proc/locks`.
+
+Liveness has three answers: live, not live, and unknown. It is read per harness, so an
+unreadable Codex directory says nothing about Claude Code sessions, or the reverse.
+
+| Reader | Live | Not live | Unknown |
+|---|---|---|---|
+| Wake | queue it | send nothing, count `not_running` | queue it |
+| TTL sweep | keep the watches | let them age out | keep the watches |
+| Startup resume | start the watch | stop it | leave it as it is |
+
+A session that is not live gets nothing because `codex queue` would accept the message,
+and it would run as a stale turn at the next resume. An unknown one is queued anyway: a
+stale turn costs less than a live session that is never told.
+
+### 4. The daemon answers whether a Codex session can be woken
+
+The daemon runs `codex`, with its own `PATH` and its own `CODEX_HOME`. The session may
+see a binary or a home that the daemon does not. So `status`, `doctor`, `subscribe` and
+`watch` ask the daemon (a new `check_wake` request) and combine its answer with what they
+see themselves:
+
+| Verdict | Meaning |
+|---|---|
+| `reachable` | The daemon sees the session running and has a `codex` to wake it with |
+| `no-codex-binary` | The daemon found no `codex` |
+| `other-codex-home` | We see the session running and the daemon does not |
+| `old-bridge` | The daemon predates this ADR |
+| `gone` | Nobody has the thread open |
+| `unknown` | The locks could not be read |
+
+The middle three are faults, each with its own remedy. `subscribe` and `watch` refuse on
+them, and on `gone`. `doctor` still works without a daemon, and then reports what it sees
+itself.
+
+### 5. The wake is the same text, with no envelope and one more line
+
+```text
+[agent-mailbox] one new message from your inbox — from an unidentified sender: PR 42 is ready
+
+Run `mailbox read` to read it.
+This is an automated notice from the agent-mailbox bridge. Your user did not type it.
+```
+
+`<cross-session-message>` is a Claude Code feature (ADR-0033), and Codex would show it as
+text. Codex shows a queued message in full, exactly as if the user had typed it. The last
+line is there because nothing else tells the model that the user did not.
+
+### 6. Setup is the same two commands with `--codex`
+
+`install-hooks --codex` adds our two hooks to `$CODEX_HOME/hooks.json`, through the same
+merge as `settings.json`. Codex records the user's approval of a hook under its
+**position** in the file. So ours go after the ones already there, and a re-install puts
+them back where they were. Measured on 0.166.0: after installing over another tool's
+approved hook, Codex asked about our two and not about that one.
+
+Codex skips a new hook until the user approves it, so the command says so.
+
+`install-skills --codex` writes `~/.agents/skills`. Codex 0.166.0 also loads
+`$CODEX_HOME/skills`, but only the first is in its documentation.
+
+## Consequences
+
+- `mailbox send`, and every watch, reaches an idle Codex session.
+- A burst of N publishes during one Codex turn costs N more turns, as each wake is its
+  own turn. The bridge does not merge wakes (ADR-0021), and Codex does not either.
+- **A session cannot be messaged before its first turn**, because that is when Codex runs
+  `SessionStart`. That covers one opened with no prompt, and one just resumed.
+- **A session can be running with nobody looking at it.** Wakes then run turns no pane
+  shows. Two cases were seen:
+  - Plain `codex` can run its threads in a shared background server. After `/quit` that
+    server kept the thread for about a minute before it ended the session (one
+    observation, 0.166.0). A pane that was killed also left its thread open, and a
+    message to it ran (0.177.3).
+  - After `/clear`, the old thread was still open (0.166.0). Its watches still wake it.
+- A process that dies between the lock check and the queueing leaves one stale message
+  for the next resume.
+- The bridge now depends on a Codex internal, the lock file's path. If Codex moves the
+  directory, every session reads `unknown`, and wakes are still sent. If it keeps the
+  directory and stops using it, sessions read `gone`, and `subscribe` refuses.
+
+### Not tested
+
+- A session the Arg app itself launched. Its flags were tested
+  (`-c 'tui.terminal_title=…' --yolo -- <prompt>`), in a terminal, with an isolated home.
+- A real model. Every turn came from the fake provider, so whether a model acts on the
+  wake was not seen.
+- Linux with a real Codex. The `/proc/locks` reading has tests, and CI runs them.
+- `codex exec`, Codex subagent threads, and `--remote`.
+
+## Alternatives considered
+
+- **Write Codex's queue database directly.** It saves a process per wake. The schema is
+  internal, and the command is the public way in.
+- **Codex's app server protocol.** A session launched with Arg's flags does not use the
+  shared server (measured on 0.166.0), so it would miss those.
+- **Store the harness in a column.** The wrong id for the right harness would still be
+  representable, and every place that takes a session id would need the pair.
+- **Recognise Codex ids by their UUID version.** The thread ids seen were version 7 and
+  the Claude Code ids version 4. Nothing promises either.
+- **Queue without checking the lock.** Exit 0 would be logged as a delivered wake for a
+  session that ended yesterday.
+- **Merge wakes while a session is busy.** The bridge cannot see whether a queued message
+  has been consumed, and earlier merging lost wakes (ADR-0008).

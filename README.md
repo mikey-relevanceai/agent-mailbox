@@ -2,7 +2,7 @@
 
 Agent mailbox lets agents be **woken by asynchronous, real-world events** instead
 of polling for them. It integrates with Claude Code (the harness we target
-first): an agent subscribes to the things it cares about, goes idle, and gets
+first) and [Codex](#codex-sessions): an agent subscribes to the things it cares about, goes idle, and gets
 woken when one of them changes. Things worth waking on:
 
 - changes in pull-request state (merge conflicts, reviews, CI)
@@ -115,7 +115,8 @@ mailbox unwatch github-pr owner/repo#42 # when done
 ```
 
 No session argument, and no `--session` flag: the session-scoped commands resolve
-*you* from the `$CLAUDE_CODE_SESSION_ID` Claude Code exports into every tool call.
+*you* from the `$CLAUDE_CODE_SESSION_ID` Claude Code exports into every tool call, or
+the `$CODEX_THREAD_ID` Codex does.
 (`publish` resolves no caller at all — it goes to the topic and wakes every
 subscriber, its author included: [ADR-0018](docs/adr/0018-publish-has-one-rule.md).)
 
@@ -191,6 +192,24 @@ without asking — and it means anything else running as you can direct it too.
 
 More detail: [docs/01-wake.md](docs/01-wake.md).
 
+### Codex sessions
+
+None of the above applies to Codex. The daemon wakes a Codex session with `codex queue`
+([ADR-0038](docs/adr/0038-codex-queue-is-the-codex-wake-wire.md)). Set it up with:
+
+```bash
+mailbox harness install-skills --codex   # skill  -> ~/.agents/skills
+mailbox harness install-hooks --codex    # hooks  -> ~/.codex/hooks.json
+```
+
+Then start Codex and, at `Hooks need review`, trust the two `mailbox harness …` hooks.
+Codex skips them until you do. A session can be messaged from its first turn onwards, at
+the address `mailbox agents` shows: `codex-<thread id>`.
+
+Tested with Codex 0.166.0 and 0.177.3 on macOS. A sandboxed session is woken but cannot
+run `mailbox read` without network access; see
+[docs/01-wake.md](docs/01-wake.md#codex-sessions).
+
 ### Everything else that has to be true
 
 Less exotic, but each one fails silently in its own way:
@@ -201,6 +220,7 @@ Less exotic, but each one fails silently in its own way:
 | On a Homebrew install, point `install-hooks` at `$(brew --prefix)/opt/mailbox/bin/mailbox` | The path you give it is the path baked into `settings.json`. Give it the versioned Cellar path — which is what `brew --prefix`'s plain `bin/` resolves to on Linux, and what an explicit Cellar path does anywhere — and the next `brew upgrade` deletes it. The `SessionStart` hook then dies exactly as in the row above: your inbox stops being registered, so peers cannot address you, while topic wakes keep working. The `opt` path is the one Homebrew re-points on upgrade ([ADR-0025](docs/adr/0025-hooks-point-at-a-stable-path.md)). |
 | After upgrading the binary: re-run `install-hooks` **and** restart `mailbox serve` | The re-run sweeps every hook name ever shipped, so an upgrade cannot leave a retired hook firing at a subcommand that no longer exists. The running daemon is still the old code and holds the lock. `brew upgrade` does not restart the `brew services` daemon. If you run it, follow the upgrade with `brew services restart mailbox`; on a service you never started, that command starts one ([ADR-0034](docs/adr/0034-brew-services-runs-the-daemon.md)). |
 | Start `mailbox serve` with the **same `HOME`** as your Claude sessions | The daemon resolves Claude Code's sessions directory **once, at startup, from its own environment**. Started by launchd/systemd with a different or missing `HOME` — or with `CLAUDE_CONFIG_DIR`/`MAILBOX_CLAUDE_SESSIONS_DIR` changed after it booted — it can wake nobody. Events still store durably; you get one `warn` line. Restart it after any such change. |
+| For Codex: the daemon finds `codex` and uses your sessions' `CODEX_HOME` | The daemon runs `codex`, from its own environment. `mailbox status` in a Codex session says `no-codex-binary` or `other-codex-home`, and `watch`/`subscribe` refuse. Set `MAILBOX_CODEX_BIN` or `CODEX_HOME` for the daemon and restart it. |
 | `gh` on the **daemon's** `PATH`, authenticated as the **daemon's** user | Adapters are spawned by `serve` and inherit its environment, so `gh auth` is checked there, not in your shell. Missing auth is fatal: the adapter exits non-zero and the supervisor gives up on that watch. |
 | Check `mailbox status` says `wake: reachable` | `watch`/`subscribe` refuse only on *positive* evidence of `no-inbox`. A session Claude Code never registered (older than 2.1.224, or a non-Claude harness) reads as `unregistered`, which is deliberately not a fault — it subscribes happily and then waits forever. |
 | `AGENT_MAILBOX_HOME` does **not** redirect the Claude sessions registry | It moves our DB, hooks and skills; the registry follows `MAILBOX_CLAUDE_SESSIONS_DIR` → `CLAUDE_CONFIG_DIR` → `HOME`. Sandboxing with `AGENT_MAILBOX_HOME` alone leaves the wake path pointed at the real `~/.claude`. |
@@ -216,7 +236,7 @@ stale skills that nothing cleans up — see
 crates/
   mailbox/            # bridge CLI + daemon binary
   mailbox-protocol/   # shared publish/subscribe types
-  mailbox-harness/    # Claude Code integration: the hook set (session-start /
+  mailbox-harness/    # Claude Code and Codex integration: the hook set (session-start /
                       # cleanup) + hooks, skills and inbound-policy install
 adapters/
   stub-adapter/       # reference adapter (synthetic edges; demo/tests)

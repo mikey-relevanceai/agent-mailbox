@@ -46,15 +46,16 @@
 //! target and fail on. A receiving agent must therefore treat `from` as optional:
 //! when it is missing, act on the content and do not try to reply.
 
-use std::collections::BTreeSet;
-
 use serde_json::{Map, Value};
 use tracing::{info, warn};
 
-use mailbox_protocol::{AdapterId, Event, Subject, Timestamp, Topic, TopicError, inbox_topic};
+use mailbox_protocol::{
+    AdapterId, CodexThreadId, Event, Subject, Timestamp, Topic, TopicError, inbox_topic,
+};
 
 use crate::bus::{Bus, BusError};
 use crate::clock::now_millis;
+use crate::liveness::LiveSessions;
 use crate::storage::{SessionId, Storage, StorageError};
 
 /// The body key carrying the sender's session id. The receiver replies by
@@ -95,6 +96,15 @@ pub enum SendError {
     )]
     InboxNotRegistered { session: String },
 
+    /// The target is a bare Codex thread id. Its inbox is under the prefixed id, and
+    /// the target is never rewritten: the same UUID could be a Claude Code session's.
+    #[error(
+        "agent {thread:?} has no registered inbox, so nothing was published. The Codex \
+         session with that thread id does: send to `{}`",
+        codex.as_str()
+    )]
+    CodexThread { thread: String, codex: SessionId },
+
     /// The target's session id cannot form an inbox topic at all.
     #[error("cannot address that agent: {0}")]
     Topic(#[from] TopicError),
@@ -113,8 +123,8 @@ pub struct AgentInbox {
     pub session: SessionId,
     /// Its inbox topic.
     pub inbox: Topic,
-    /// Whether a Claude Code process is still running for this session
-    /// ([`crate::doctor::live_claude_sessions`]).
+    /// Whether a process is still running for this session
+    /// ([`crate::liveness`]).
     ///
     /// It says the agent EXISTS, not that it is idle, healthy, or reachable — a
     /// live process may be mid-turn, and `mailbox doctor` is the command that
@@ -182,6 +192,15 @@ pub async fn send(
             to = to.as_str(),
             "rejected a send: target has no registered inbox"
         );
+        if let Ok(thread) = CodexThreadId::parse(to.as_str()) {
+            let codex = SessionId::codex(&thread);
+            if is_registered(storage, &codex).await? {
+                return Err(SendError::CodexThread {
+                    thread: to.as_str().to_string(),
+                    codex,
+                });
+            }
+        }
         return Err(SendError::InboxNotRegistered {
             session: to.as_str().to_string(),
         });
@@ -289,14 +308,11 @@ async fn is_registered(storage: &Storage, session: &SessionId) -> Result<bool, S
 
 /// Every registered agent inbox, with liveness, marking `caller` as itself.
 ///
-/// `live` is the set of session ids that currently have a Claude Code process, as
-/// read from the process table by [`crate::doctor::live_claude_sessions`]. It is
-/// passed in rather than scanned here so the whole listing is measured in ONE `ps`
-/// call, and so this function stays a pure projection a test can drive directly.
+/// `live` is passed in rather than read here so the whole listing is judged on ONE
+/// read, and so this function stays a pure projection a test can drive directly.
 ///
-/// A session missing from `live` reads as `live: false`. That understates when the
-/// process table could not be read at all — the same direction the pidfile probe
-/// this replaces erred in, and the safe one: never claim an agent is there.
+/// A session whose liveness is unknown reads as `live: false`. That understates, which
+/// is the safe direction: never claim an agent is there.
 ///
 /// `caller` is `None` when the lister is not a session — a human at a terminal.
 /// Marking a row is the ONLY thing the caller is used for, so the listing is
@@ -304,7 +320,7 @@ async fn is_registered(storage: &Storage, session: &SessionId) -> Result<bool, S
 /// is addressable is the same question whoever asks it.
 pub async fn list(
     storage: &Storage,
-    live: &BTreeSet<SessionId>,
+    live: &LiveSessions,
     caller: Option<&SessionId>,
 ) -> Result<Vec<AgentInbox>, SendError> {
     let sessions = storage.list_agent_inboxes().await?;
@@ -315,7 +331,7 @@ pub async fn list(
         // `expect` keeps the impossible case a value, not a panic.
         let inbox = inbox_topic(&session)?;
         agents.push(AgentInbox {
-            live: live.contains(&session),
+            live: live.is_live(&session),
             is_self: caller.is_some_and(|caller| caller == &session),
             session,
             inbox,
@@ -577,7 +593,7 @@ mod tests {
         );
 
         assert!(
-            list(&storage, &BTreeSet::new(), Some(&b))
+            list(&storage, &LiveSessions::default(), Some(&b))
                 .await
                 .unwrap()
                 .is_empty(),
@@ -597,7 +613,9 @@ mod tests {
             .await
             .unwrap();
 
-        let agents = list(&storage, &BTreeSet::new(), Some(&a)).await.unwrap();
+        let agents = list(&storage, &LiveSessions::default(), Some(&a))
+            .await
+            .unwrap();
         assert_eq!(
             agents
                 .iter()
@@ -619,7 +637,9 @@ mod tests {
         register(&bus, &a).await;
         register(&bus, &b).await;
 
-        let anonymous = list(&storage, &BTreeSet::new(), None).await.unwrap();
+        let anonymous = list(&storage, &LiveSessions::default(), None)
+            .await
+            .unwrap();
         assert_eq!(
             anonymous
                 .iter()
@@ -635,7 +655,9 @@ mod tests {
 
         // The rows are otherwise identical to what a session sees, so a human and an
         // agent are reading the same fleet — only the marking differs.
-        let as_a = list(&storage, &BTreeSet::new(), Some(&a)).await.unwrap();
+        let as_a = list(&storage, &LiveSessions::default(), Some(&a))
+            .await
+            .unwrap();
         assert_eq!(
             anonymous
                 .iter()
@@ -658,7 +680,7 @@ mod tests {
         register(&bus, &a).await;
         register(&bus, &b).await;
 
-        let live = BTreeSet::from([SessionId::new("s-a")]);
+        let live = LiveSessions::of_claude([SessionId::new("s-a")].into());
         let agents = list(&storage, &live, Some(&a)).await.unwrap();
         assert!(agents[0].live, "s-a has a live Claude Code process");
         assert!(
@@ -666,9 +688,32 @@ mod tests {
             "s-b is registered and addressable, but nobody is running it"
         );
 
-        // An empty set (including the "could not read the process table" case) never
-        // claims an agent is there.
-        let agents = list(&storage, &BTreeSet::new(), Some(&a)).await.unwrap();
+        // Not being able to tell never claims an agent is there.
+        let agents = list(&storage, &LiveSessions::default(), Some(&a))
+            .await
+            .unwrap();
         assert!(agents.iter().all(|x| !x.live));
+    }
+
+    /// Arg and Codex show a bare thread id, so that is what a sender is likely to have.
+    /// It is corrected, never rewritten: the same UUID could be a Claude Code session.
+    #[tokio::test]
+    async fn a_bare_codex_thread_id_is_refused_naming_the_address_that_works() {
+        let (bus, storage, _dir) = fresh().await;
+        let thread = CodexThreadId::parse("01a2690f-d5c4-7953-abe8-3bb2fff475a0").unwrap();
+        let to = |id: &str| send(&bus, &storage, None, SessionId::new(id), Map::new(), None);
+
+        let before = to(thread.as_str()).await.unwrap_err();
+        assert!(
+            matches!(before, SendError::InboxNotRegistered { .. }),
+            "{before:?}"
+        );
+
+        register(&bus, &SessionId::codex(&thread)).await;
+        let refused = to(thread.as_str()).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("send to `codex-01a2690f-d5c4-7953-abe8-3bb2fff475a0`"),
+            "{refused}"
+        );
     }
 }

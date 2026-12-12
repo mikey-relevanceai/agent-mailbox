@@ -132,6 +132,10 @@ pub fn mailbox_bin() -> &'static str {
 pub fn mailbox_command() -> Command {
     let mut cmd = Command::new(mailbox_bin());
     cmd.env_remove("CLAUDE_CODE_SESSION_ID");
+    cmd.env_remove("CODEX_THREAD_ID");
+    // Nor may a test read the developer's real Codex sessions, or queue a turn to one.
+    cmd.env("CODEX_HOME", "/nonexistent/codex-home");
+    cmd.env("MAILBOX_CODEX_BIN", "/nonexistent/codex");
     cmd
 }
 
@@ -300,7 +304,13 @@ impl Env {
     /// resolvers pointed at the freshly built binaries and the github-pr poller's
     /// `gh` overridden to the fake. Blocks until the socket is accepting.
     pub fn start_daemon(&self) -> Daemon {
+        self.start_daemon_with(&[])
+    }
+
+    /// [`Env::start_daemon`] with more of its environment set.
+    pub fn start_daemon_with(&self, extra_env: &[(&str, &std::ffi::OsStr)]) -> Daemon {
         let child = mailbox_command()
+            .envs(extra_env.iter().copied())
             .arg("serve")
             .env("AGENT_MAILBOX_DB", &self.db_path)
             // tempdir root — without this a test would bump files under the

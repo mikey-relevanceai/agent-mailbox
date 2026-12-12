@@ -24,52 +24,92 @@
 //!
 //! # The one fault worth reporting
 //!
-//! [`Reachability::NoInbox`]: the process is alive, but Claude Code gave it no socket,
+//! [`WakeFault::NoInbox`]: the process is alive, but Claude Code gave it no socket,
 //! so **nothing can wake it** — not this bridge, not a peer agent, not anything. It is
-//! the only verdict that is a fault, and it is not something the mailbox can fix: the
+//! the only verdict that is a fault for a Claude Code session, and it is not something the mailbox can fix: the
 //! session must be restarted. `mailbox watch` and `mailbox subscribe` refuse up front
 //! for the same reason, so in practice this is only reached by a session whose socket
 //! went away after it subscribed.
+//!
+//! # Codex sessions (ADR-0038)
+//!
+//! The same read, from different facts: does a process hold the thread's lock, and is
+//! there a `codex` binary to queue the wake with? Both depend on the environment, and
+//! the environment that matters is the daemon's. So the CLI asks the daemon too, and
+//! [`WakeVerdict::confirmed_by`] combines the answers.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use tracing::warn;
 
-use mailbox_protocol::SessionId;
+use mailbox_protocol::{CodexThreadId, Harness, SessionId};
 
 use crate::claude_registry::ClaudeRegistry;
+use crate::codex_queue::CodexCli;
+use crate::codex_threads::{CodexThreads, codex_home_from_env};
+use crate::liveness::Liveness;
 
-/// What to do about [`Reachability::NoInbox`], the one fault.
-///
-/// A constant rather than a per-variant `Option` lookup, because every caller reaches
-/// it having ALREADY established it is on the fault path — the `subscribe`/`watch`
-/// refusal, `status`'s `wake:` line, and `doctor`'s footer. Handed an `Option` each of
-/// them had to paper over the impossible `None`, and the papering-over is what could go
-/// quiet: a fault reported with nothing to do about it, or a dangling "no-inbox — ".
-pub const NO_INBOX_REMEDY: &str = "Claude Code bound this session no inbox socket, so nothing can wake it. \
+const NO_INBOX_REMEDY: &str = "Claude Code bound this session no inbox socket, so nothing can wake it. \
      Restart the session. If it persists, the cross-session messaging gate is off \
      for it: set \"env\": {\"CLAUDE_CODE_HARBOR_KITE\": \"1\"} in ~/.claude/settings.json \
      (user scope only — project settings are ignored) and start a NEW session; the \
      gate is read once at startup. Also check `claude --version` (2.1.226+).";
 
+const NO_CODEX_REMEDY: &str = "The mailbox daemon found no `codex` binary to wake this session with. Set \
+     MAILBOX_CODEX_BIN to its absolute path in the environment `mailbox serve` runs in, \
+     and restart it.";
+
+const OTHER_CODEX_HOME_REMEDY: &str = "This Codex session is running, but the mailbox daemon cannot see it: the daemon \
+     looks in its own CODEX_HOME (~/.codex when unset), and this session uses another. \
+     Start `mailbox serve` with the same CODEX_HOME as the session.";
+
+const OLD_BRIDGE_REMEDY: &str = "The running mailbox daemon predates Codex support, so it cannot wake this \
+     session. Restart `mailbox serve` with this version.";
+
+/// Why a running session cannot be woken. Every one needs a human.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeFault {
+    /// Claude Code bound it no inbox socket. Not fixable from here; the session has to
+    /// be restarted.
+    NoInbox,
+    /// A Codex session, and no `codex` binary to queue its wake with.
+    NoCodexBinary,
+    /// A Codex session in a Codex home the daemon does not look in.
+    OtherCodexHome,
+    /// A Codex session, and a daemon from before Codex support.
+    OldBridge,
+}
+
+impl WakeFault {
+    /// What to do about it. Total, so a fault is never reported with no way out.
+    pub fn remedy(&self) -> &'static str {
+        match self {
+            WakeFault::NoInbox => NO_INBOX_REMEDY,
+            WakeFault::NoCodexBinary => NO_CODEX_REMEDY,
+            WakeFault::OtherCodexHome => OTHER_CODEX_HOME_REMEDY,
+            WakeFault::OldBridge => OLD_BRIDGE_REMEDY,
+        }
+    }
+}
+
 /// Whether a session can be woken, and if not, why not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reachability {
-    /// Live process, bound inbox socket. A publish to a topic it subscribes to will
+    /// Live process, and a way to wake it. A publish to a topic it subscribes to will
     /// reach it.
     Reachable,
 
-    /// Live process, but Claude Code bound it no inbox socket — so nothing can wake
-    /// it. **The fault.** Not fixable from here; the session has to be restarted.
-    NoInbox,
+    /// Live process that nothing can wake.
+    Fault(WakeFault),
 
-    /// No live Claude Code process. Normal — sessions end — and NOT a fault. Reporting
+    /// No live process. Normal — sessions end — and NOT a fault. Reporting
     /// a finished session as broken is what once made a real bug look ten times bigger
     /// than it was.
     Gone,
 
     /// Claude Code has never registered this session, so we know nothing about it —
-    /// it may be a harness that is not Claude Code at all.
+    /// it may be a harness that is neither Claude Code nor Codex.
     ///
     /// Distinct from [`Reachability::Gone`] on purpose: "it ended" and "I cannot see
     /// it" are different answers, and only the second is a reason to withhold
@@ -78,16 +118,14 @@ pub enum Reachability {
 }
 
 impl Reachability {
-    /// Whether this verdict is something a human should act on.
-    pub fn is_fault(&self) -> bool {
-        matches!(self, Reachability::NoInbox)
-    }
-
     /// A stable one-word label for output and `--json`.
     pub fn label(&self) -> &'static str {
         match self {
             Reachability::Reachable => "reachable",
-            Reachability::NoInbox => "no-inbox",
+            Reachability::Fault(WakeFault::NoInbox) => "no-inbox",
+            Reachability::Fault(WakeFault::NoCodexBinary) => "no-codex-binary",
+            Reachability::Fault(WakeFault::OtherCodexHome) => "other-codex-home",
+            Reachability::Fault(WakeFault::OldBridge) => "old-bridge",
             Reachability::Gone => "gone",
             Reachability::Unregistered => "unregistered",
         }
@@ -105,14 +143,25 @@ impl Reachability {
 /// that quietly skips the case. As a variant it has to be matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeVerdict {
-    /// Read from Claude Code's registry.
+    /// Read from the harness's own state.
     Known(Reachability),
-    /// The sessions directory could not be located or read, so nothing is known. NOT
+    /// The harness's state could not be located or read, so nothing is known. NOT
     /// a fault, and never to be reported as one.
     Unknown,
 }
 
 impl WakeVerdict {
+    const ALL: [WakeVerdict; 8] = [
+        WakeVerdict::Known(Reachability::Reachable),
+        WakeVerdict::Known(Reachability::Fault(WakeFault::NoInbox)),
+        WakeVerdict::Known(Reachability::Fault(WakeFault::NoCodexBinary)),
+        WakeVerdict::Known(Reachability::Fault(WakeFault::OtherCodexHome)),
+        WakeVerdict::Known(Reachability::Fault(WakeFault::OldBridge)),
+        WakeVerdict::Known(Reachability::Gone),
+        WakeVerdict::Known(Reachability::Unregistered),
+        WakeVerdict::Unknown,
+    ];
+
     /// A stable one-word label, for `--json` and for the head of a human line.
     ///
     /// `unknown` is deliberately a word rather than a null: the consumer is a Claude
@@ -123,6 +172,49 @@ impl WakeVerdict {
             WakeVerdict::Unknown => "unknown",
         }
     }
+
+    /// The fault, when a running session cannot be woken.
+    pub fn fault(&self) -> Option<WakeFault> {
+        match self {
+            WakeVerdict::Known(Reachability::Fault(fault)) => Some(*fault),
+            WakeVerdict::Known(
+                Reachability::Reachable | Reachability::Gone | Reachability::Unregistered,
+            )
+            | WakeVerdict::Unknown => None,
+        }
+    }
+
+    /// This process's own verdict on a Codex session, corrected by the daemon's.
+    ///
+    /// The daemon does the waking, so its answer stands. Except that a session we can
+    /// see running and it cannot is neither gone nor unknown: the two are reading
+    /// different Codex homes.
+    pub fn confirmed_by(self, daemon: DaemonVerdict) -> WakeVerdict {
+        let seen_running = matches!(
+            self,
+            WakeVerdict::Known(Reachability::Reachable | Reachability::Fault(_))
+        );
+        match daemon {
+            DaemonVerdict::Unreachable => self,
+            DaemonVerdict::PredatesCodex if seen_running => {
+                WakeVerdict::Known(Reachability::Fault(WakeFault::OldBridge))
+            }
+            DaemonVerdict::PredatesCodex => self,
+            DaemonVerdict::Answered(
+                WakeVerdict::Known(Reachability::Gone) | WakeVerdict::Unknown,
+            ) if seen_running => WakeVerdict::Known(Reachability::Fault(WakeFault::OtherCodexHome)),
+            DaemonVerdict::Answered(verdict) => verdict,
+        }
+    }
+}
+
+/// What the daemon said when asked about a Codex session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonVerdict {
+    Answered(WakeVerdict),
+    /// It did not understand the question, so it cannot wake Codex either.
+    PredatesCodex,
+    Unreachable,
 }
 
 /// Serialised as its [`WakeVerdict::label`], so every `--json` emission site gets the
@@ -134,11 +226,21 @@ impl serde::Serialize for WakeVerdict {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for WakeVerdict {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let label = <String as serde::Deserialize>::deserialize(deserializer)?;
+        WakeVerdict::ALL
+            .into_iter()
+            .find(|verdict| verdict.label() == label)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown wake verdict {label:?}")))
+    }
+}
+
 /// One session's verdict.
 #[derive(Debug, Clone)]
 pub struct SessionReport {
     pub session: SessionId,
-    pub reachability: Reachability,
+    pub verdict: WakeVerdict,
     /// Claude Code's display name, when it has one. For humans reading the table.
     pub name: Option<String>,
 }
@@ -152,33 +254,39 @@ pub struct FleetReport {
 impl FleetReport {
     /// Sessions that can be woken.
     pub fn reachable(&self) -> usize {
-        self.count(Reachability::Reachable)
+        self.count(WakeVerdict::Known(Reachability::Reachable))
     }
 
-    /// Sessions that are alive and cannot be woken — **the fault**.
+    /// Claude Code sessions that are alive and have no inbox socket.
     pub fn no_inbox(&self) -> usize {
-        self.count(Reachability::NoInbox)
+        self.count(WakeVerdict::Known(Reachability::Fault(WakeFault::NoInbox)))
     }
 
     /// Sessions whose process has ended. Not a fault.
     pub fn gone(&self) -> usize {
-        self.count(Reachability::Gone)
+        self.count(WakeVerdict::Known(Reachability::Gone))
     }
 
-    fn count(&self, want: Reachability) -> usize {
-        self.sessions
-            .iter()
-            .filter(|r| r.reachability == want)
-            .count()
+    /// Sessions whose harness's state could not be read. Not a fault either.
+    pub fn unknown(&self) -> usize {
+        self.count(WakeVerdict::Unknown)
     }
 
-    /// Whether anything here needs a human.
+    fn count(&self, want: WakeVerdict) -> usize {
+        self.sessions.iter().filter(|r| r.verdict == want).count()
+    }
+
+    /// The fault of every session that is alive and cannot be woken. Each needs a human.
+    pub fn faults(&self) -> impl Iterator<Item = WakeFault> {
+        self.sessions.iter().filter_map(|r| r.verdict.fault())
+    }
+
     pub fn has_fault(&self) -> bool {
-        self.sessions.iter().any(|r| r.reachability.is_fault())
+        self.faults().next().is_some()
     }
 }
 
-/// Read the reachability of `sessions` from `registry`.
+/// Read the reachability of Claude Code `sessions` from `registry`.
 ///
 /// Pure over its inputs — the registry and the live-process set are both injected —
 /// so every verdict is unit-testable without a process table or a real `~/.claude`.
@@ -190,7 +298,7 @@ pub fn report(
     let sessions = sessions
         .iter()
         .map(|session| SessionReport {
-            reachability: reachability_of(session, registry, live),
+            verdict: WakeVerdict::Known(reachability_of(session, registry, live)),
             name: registry.get(session).and_then(|e| e.name.clone()),
             session: session.clone(),
         })
@@ -198,7 +306,7 @@ pub fn report(
     FleetReport { sessions }
 }
 
-/// The ONE definition of "can this session be woken?".
+/// The ONE definition of "can this Claude Code session be woken?".
 ///
 /// Every caller that acts on the answer goes through here and matches the enum
 /// exhaustively — `doctor` to report it, and `subscribe`/`watch` to refuse on it. That
@@ -223,7 +331,21 @@ pub fn reachability_of(
     if entry.inbox_socket().is_some() {
         Reachability::Reachable
     } else {
-        Reachability::NoInbox
+        Reachability::Fault(WakeFault::NoInbox)
+    }
+}
+
+/// The ONE definition of "can this Codex session be woken?", as seen from a process
+/// whose Codex home is `home`.
+fn codex_verdict(thread: &CodexThreadId, home: Option<&Path>) -> WakeVerdict {
+    let threads = home.map(CodexThreads::read_home).unwrap_or_default();
+    match threads.liveness(thread) {
+        Liveness::Unknown => WakeVerdict::Unknown,
+        Liveness::NotLive => WakeVerdict::Known(Reachability::Gone),
+        Liveness::Live => WakeVerdict::Known(match CodexCli::find(home) {
+            Ok(_) => Reachability::Reachable,
+            Err(_) => Reachability::Fault(WakeFault::NoCodexBinary),
+        }),
     }
 }
 
@@ -237,7 +359,13 @@ pub fn reachability_of(
 ///
 /// Deliberately local, so the answer survives the bridge being down: it reads Claude
 /// Code's registry and the process table, exactly as `doctor` does.
+///
+/// For a Codex session this is only THIS process's view; see
+/// [`WakeVerdict::confirmed_by`].
 pub fn wake_verdict(session: &SessionId) -> WakeVerdict {
+    if let Harness::Codex(thread) = session.harness() {
+        return codex_verdict(&thread, codex_home_from_env().as_deref());
+    }
     // Two distinct ways to know nothing, and only one of them leaves a trace of its
     // own: `read_dir` warns about a directory it could not read, while a directory
     // that cannot even be RESOLVED never reaches it. Logged here so a fleet of
@@ -258,13 +386,7 @@ pub fn wake_verdict(session: &SessionId) -> WakeVerdict {
     WakeVerdict::Known(reachability_of(session, &registry, &live))
 }
 
-/// The session ids that currently have a live Claude Code process.
-///
-/// Claude Code registers every session in `~/.claude/sessions/<pid>.json`, so the id →
-/// pid mapping is published first-hand. This used to be reconstructed by shelling out
-/// to `ps ax -o args=` and parsing `--session-id` / `--resume` out of Claude Code's own
-/// argv, with the parsing rules guessed and pinned by tests; the registry states it
-/// outright.
+/// Which of `registry`'s sessions have a live Claude Code process.
 ///
 /// **The registry is not liveness** — an entry outlives the process that wrote it (this
 /// machine held nineteen, spanning five days) — so every entry is confirmed against the
@@ -273,12 +395,6 @@ pub fn wake_verdict(session: &SessionId) -> WakeVerdict {
 /// Best-effort by design: a session whose Claude Code is too old to register itself is
 /// invisible here and will be treated as gone. That is the accepted cost of the 2.1.226+
 /// floor ADR-0021 sets.
-pub fn live_claude_sessions() -> Option<BTreeSet<SessionId>> {
-    let registry = ClaudeRegistry::open().ok()?;
-    live_from(&registry)
-}
-
-/// The pure half of [`live_claude_sessions`]: which registered sessions are running.
 ///
 /// `None` means **we could not tell**, not "none are". An unreadable sessions directory
 /// yields an empty registry, and returning that as an authoritative empty set is how a
@@ -360,8 +476,11 @@ mod tests {
             &live(&["has-inbox", "no-inbox"]),
         );
 
-        assert_eq!(out.sessions[0].reachability, Reachability::Reachable);
-        assert_eq!(out.sessions[1].reachability, Reachability::NoInbox);
+        assert_eq!(
+            out.sessions[0].verdict,
+            WakeVerdict::Known(Reachability::Reachable)
+        );
+        assert_eq!(out.sessions[1].verdict.fault(), Some(WakeFault::NoInbox));
         assert!(
             out.has_fault(),
             "a live session nothing can wake is the one thing worth reporting"
@@ -381,7 +500,10 @@ mod tests {
         // Registered, socket present — but no live process.
         let out = report(&[SessionId::new("finished")], &registry, &live(&[]));
 
-        assert_eq!(out.sessions[0].reachability, Reachability::Gone);
+        assert_eq!(
+            out.sessions[0].verdict,
+            WakeVerdict::Known(Reachability::Gone)
+        );
         assert!(!out.has_fault(), "a session that ended is not a fault");
     }
 
@@ -430,7 +552,67 @@ mod tests {
 
         let out = report(&[SessionId::new("stranger")], &registry, &live(&[]));
 
-        assert_eq!(out.sessions[0].reachability, Reachability::Unregistered);
+        assert_eq!(
+            out.sessions[0].verdict,
+            WakeVerdict::Known(Reachability::Unregistered)
+        );
         assert!(!out.has_fault(), "an unknown session is not a fault");
+    }
+
+    const REACHABLE: WakeVerdict = WakeVerdict::Known(Reachability::Reachable);
+    const GONE: WakeVerdict = WakeVerdict::Known(Reachability::Gone);
+
+    /// The daemon does the waking, from an environment of its own. What the CLI sees on
+    /// its own is not enough to promise a wake.
+    #[test]
+    fn a_codex_session_is_reachable_only_if_the_daemon_can_reach_it() {
+        let no_binary = WakeVerdict::Known(Reachability::Fault(WakeFault::NoCodexBinary));
+        let fault = |local: WakeVerdict, daemon| local.confirmed_by(daemon).fault();
+        use DaemonVerdict::{Answered, PredatesCodex, Unreachable};
+
+        assert_eq!(REACHABLE.confirmed_by(Answered(REACHABLE)), REACHABLE);
+        assert_eq!(
+            fault(REACHABLE, Answered(no_binary)),
+            Some(WakeFault::NoCodexBinary)
+        );
+        assert_eq!(
+            no_binary.confirmed_by(Answered(REACHABLE)),
+            REACHABLE,
+            "only the daemon needs the binary"
+        );
+        for blind in [GONE, WakeVerdict::Unknown] {
+            assert_eq!(
+                fault(REACHABLE, Answered(blind)),
+                Some(WakeFault::OtherCodexHome)
+            );
+        }
+        assert_eq!(fault(REACHABLE, PredatesCodex), Some(WakeFault::OldBridge));
+        assert_eq!(REACHABLE.confirmed_by(Unreachable), REACHABLE);
+    }
+
+    /// An ended session is never a fault, whatever the daemon is.
+    #[test]
+    fn an_ended_codex_session_stays_gone() {
+        for daemon in [
+            DaemonVerdict::Answered(GONE),
+            DaemonVerdict::PredatesCodex,
+            DaemonVerdict::Unreachable,
+        ] {
+            assert_eq!(GONE.confirmed_by(daemon), GONE);
+        }
+    }
+
+    /// The daemon sends its verdict as the label, so each must be distinct and decode.
+    #[test]
+    fn every_verdict_survives_the_wire() {
+        for verdict in WakeVerdict::ALL {
+            let json = serde_json::to_string(&verdict).unwrap();
+            assert_eq!(
+                serde_json::from_str::<WakeVerdict>(&json).unwrap(),
+                verdict,
+                "{json}"
+            );
+        }
+        assert!(serde_json::from_str::<WakeVerdict>("\"banana\"").is_err());
     }
 }

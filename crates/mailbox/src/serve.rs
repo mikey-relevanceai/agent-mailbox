@@ -70,6 +70,7 @@ use mailbox_protocol::{
 };
 
 use mailbox::bus::Bus;
+use mailbox::liveness::LiveSessions;
 use mailbox::resolver::DefaultResolver;
 use mailbox::storage::{
     HistoryScope, SessionId, Storage, StorageConfig, SubscribeKind, WatchFilters, history_cutoff,
@@ -196,7 +197,11 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
         );
         PathBuf::new()
     });
-    let bus = Bus::with_waker(storage.clone(), Waker::new(&sessions_dir));
+    let codex_home = mailbox::codex_threads::codex_home_from_env();
+    let bus = Bus::with_waker(
+        storage.clone(),
+        Waker::new(&sessions_dir).with_codex_home(codex_home.clone()),
+    );
 
     // 4. Build the watch supervisor with the default resolver: a `stub` watch
     //    spawns the reference adapter (card 09) and a `github-pr` watch spawns the
@@ -216,16 +221,9 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
     //    through it. An idle session takes zero turns and can never re-`watch`, so a
     //    watch not resumed here stays dead for that session's life.
     //
-    //    An unreadable process table means we cannot prove ANY session alive. Doing
-    //    the reconcile anyway would stop every watch on a `ps` hiccup, so we skip it
-    //    loudly instead and let the first successful sweep reconcile.
-    match mailbox::doctor::live_claude_sessions() {
-        Some(live) => reconcile_startup(&storage, &supervisor, &live).await?,
-        None => warn!(
-            "could not read the process table, so no watch could be proven wanted; \
-             skipped the startup reconcile (the periodic sweep will reconcile instead)"
-        ),
-    }
+    //    An unreadable session source proves nothing about its sessions, so a watch
+    //    held only by those is left as it is.
+    reconcile_startup(&storage, &supervisor, &LiveSessions::read()).await?;
 
     // 6. We hold the lock, so any leftover socket node is provably stale.
     let socket_path = config.socket_path();
@@ -240,13 +238,14 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
         // Where wakes land. Worth a line: it is the one path a "why didn't my agent
         // wake?" investigation has to check agrees with what `watchPaths` registered.
         sessions_dir = %sessions_dir.display(),
+        codex_home = ?codex_home,
         max_connections = limits.max_connections,
         "bridge serving (single writer + waker + supervisor); Ctrl-C or SIGTERM to stop"
     );
 
     // 7. Periodically sweep stale interests so a hard-killed session's watch is
     //    reconciled and its adapter stopped when its interest hits zero. The
-    //    sweep reads the process table for liveness first, so a live-but-silent
+    //    sweep reads session liveness first, so a live-but-silent
     //    session is never swept out from under itself (ADR-0017).
     let sweeper = spawn_sweeper(supervisor.clone(), storage.clone());
 
@@ -282,8 +281,7 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
 /// swept out from under it.
 ///
 /// Each pass also forgets suspended state older than the retention window
-/// (ADR-0026). That needs no process table — a suspended row has no adapter and no
-/// liveness to check — so it runs even when the sweep proper is skipped.
+/// (ADR-0026). A suspended row has no adapter and no liveness to check.
 ///
 /// The interval must stay well below the TTL: the sweep is also the liveness
 /// refresh, so a session needs several probes inside one TTL window for a single
@@ -310,15 +308,7 @@ fn spawn_sweeper(supervisor: Supervisor, storage: Storage) -> tokio::task::JoinH
                     "could not expire suspended sessions"
                 );
             }
-            // ONE `ps` per sweep, not one per interested session. An unreadable
-            // process table would look like "every session is dead", so it skips the
-            // sweep entirely rather than reap live agents' watches on a hiccup — the
-            // TTL is generous enough to absorb several missed sweeps.
-            let Some(live) = mailbox::doctor::live_claude_sessions() else {
-                warn!("could not read the process table; skipped this TTL sweep");
-                continue;
-            };
-            match supervisor.sweep(ttl, live).await {
+            match supervisor.sweep(ttl, LiveSessions::read()).await {
                 Ok(swept) if !swept.is_empty() => {
                     info!(
                         count = swept.len(),
@@ -552,6 +542,7 @@ fn request_op(request: &Request) -> &'static str {
         Request::History { .. } => "history",
         Request::EndSession { .. } => "end_session",
         Request::ResumeSession { .. } => "resume_session",
+        Request::CheckWake { .. } => "check_wake",
     }
 }
 
@@ -575,7 +566,8 @@ fn request_session(request: &Request) -> Option<&SessionId> {
         | Request::WatchReviewRequests { session, .. }
         | Request::UnwatchReviewRequests { session, .. }
         | Request::EndSession { session }
-        | Request::ResumeSession { session } => Some(session),
+        | Request::ResumeSession { session }
+        | Request::CheckWake { session } => Some(session),
         // For a send, the session that acted is the SENDER (the recipient is
         // logged by the agents module with both ends) — and there may be none, when
         // a human sent it. `agents` marks its caller and otherwise ignores it, so it
@@ -624,7 +616,8 @@ fn request_topic(request: &Request) -> Option<&Topic> {
         | Request::Agents { .. }
         | Request::Topics { .. }
         | Request::EndSession { .. }
-        | Request::ResumeSession { .. } => None,
+        | Request::ResumeSession { .. }
+        | Request::CheckWake { .. } => None,
     }
 }
 
@@ -751,6 +744,9 @@ async fn dispatch(ctx: &Ctx, request: Request) -> Response {
         } => history(storage, session, topic, within_ms, limit).await,
         Request::EndSession { session } => end_session(storage, supervisor, session).await,
         Request::ResumeSession { session } => resume_session(storage, supervisor, session).await,
+        Request::CheckWake { session } => Response::WakeChecked {
+            verdict: mailbox::doctor::wake_verdict(&session),
+        },
     }
 }
 
@@ -781,15 +777,14 @@ async fn send(
 
 /// Thin translation over [`mailbox::agents::list`] (card-16 discovery).
 ///
-/// The live-session scan happens HERE, once per request: it shells out to `ps`, so
-/// it must not be repeated per listed agent. An unreadable process table yields an
-/// empty set, i.e. every agent reads `live: false` — an understatement, never a
-/// claim that an absent agent is there.
+/// Liveness is read HERE, once per request, rather than per listed agent. A session
+/// whose harness cannot be read reads `live: false` — an understatement, never a claim
+/// that an absent agent is there.
 ///
 /// `caller` is optional and only decides which row is marked `is_self`; a human
 /// listing the fleet sees the same fleet with nothing marked.
 async fn agents(storage: &Storage, caller: Option<SessionId>) -> Response {
-    let live = mailbox::doctor::live_claude_sessions().unwrap_or_default();
+    let live = LiveSessions::read();
     match mailbox::agents::list(storage, &live, caller.as_ref()).await {
         Ok(agents) => Response::Agents {
             agents: agents

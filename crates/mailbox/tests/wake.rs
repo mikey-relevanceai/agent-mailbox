@@ -199,7 +199,7 @@ fn subscribe_refuses_for_a_session_that_nothing_could_wake() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("no Claude Code inbox socket"),
+        stderr.contains("bound this session no inbox socket"),
         "the failure must say what is wrong: {stderr}"
     );
     assert!(

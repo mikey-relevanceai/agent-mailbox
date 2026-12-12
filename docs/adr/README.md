@@ -13,6 +13,9 @@ publish → write that subscriber's Claude Code inbox socket
         → the idle session takes a turn
 ```
 
+A Codex subscriber is the same hop with a different last step: the daemon runs
+`codex queue` ([ADR-0038](0038-codex-queue-is-the-codex-wake-wire.md)).
+
 **One hop, and that is the whole wake path.** No file, no watch, no hook, no exit
 code. Claude Code binds a per-session Unix socket and starts a turn on an idle
 session when something is written to it; the daemon writes it directly, in the
@@ -85,6 +88,7 @@ the reasoning, not for the mechanism.
 | [0035](0035-github-list-polls-are-conditional.md) | The `github-pr` adapter fetches its three REST lists with `If-None-Match` and the last `ETag`, so an unchanged list is a 304 that GitHub does not bill. Before it, 35 watches came to about 6,300 billed calls an hour against a 5,000/hr limit (inferred from 3 billed calls per poll), and `daemon.log` showed adapters giving up on rate limits every hour since 27 Nov (measured). Tags live in adapter memory; a restart costs one billed call per list | Accepted |
 | [0036](0036-pushes-wake-only-sessions-that-ask.md) | A `github-pr` adapter publishes each head move (`head_changed`, both SHAs, linking `<repo>/compare/<old>..<new>`) on the PR's push topic `github.pr-push.<o>/<r>#<n>`, read from `headRefOid` on the poll's existing `gh pr view`. Only a session that watched with `--push` is subscribed, so the choice is per session and never refused. Not default-on: 16 of 27 running watches were on Mikey's own PRs (measured). Not shared watch state: ADR-0029's refusal would block a reviewer whenever the author's agent also watched | Proposed |
 | [0037](0037-review-request-filters-narrow-the-search.md) | A `github-review-requests` watch takes `--repo <owner/repo>` (repeatable allow list) and `--direct-only`, spliced into the search query as `repo:` qualifiers and `user-review-requested:`, so an excluded PR is never fetched. ADR-0029's sharing rule carries over: filters live on the watch row, the topic is unchanged, a change is refused while another session holds interest. A baseline records its query, and one taken under other filters re-baselines silently, so a filter change fires no burst. No `requested_via` field | Proposed |
+| [0038](0038-codex-queue-is-the-codex-wake-wire.md) | The daemon wakes a Codex session by running `codex queue --thread <id> --message <text>`. A Codex session is `codex-<thread id>` on the bus, so an id says which harness owns it; a caller with both harnesses' variables set is refused. "Running" is a kernel-held lock on Codex's per-thread lock file, read without taking it, because `codex queue` exits 0 for an ended session (measured). `status`, `doctor`, `subscribe` and `watch` ask the daemon, whose environment decides. `install-hooks --codex` and `install-skills --codex` set it up | Proposed |
 
 ## When to write one
 
