@@ -17,7 +17,7 @@ pub mod claude_registry;
 pub mod clock;
 pub mod codex_queue;
 pub mod codex_threads;
-mod codex_wakes;
+pub mod codex_wakes;
 pub mod doctor;
 pub mod host;
 pub mod live_sessions;

@@ -346,8 +346,8 @@ The two top lines answer different questions, and the first is the load-bearing 
 - **`wake: reachable`** — mail can reach you while you are idle. `wake: no-inbox` (or,
   in Codex, `no-usable-codex`, `other-codex-home` or `old-bridge`) means nothing can,
   and you should act exactly as for a refusal above. `unregistered` (not a Claude Code
-  session, as far as Claude Code knows) and `unknown` (its session registry could not be
-  read) are neither a fault nor a promise.
+  session, as far as Claude Code knows) and `unknown` (its state could not be read, or
+  the bridge did not answer for a Codex session) are neither a fault nor a promise.
 - **`inbox topic: agent.<id> (registered)`** — peers can `send` to you. This is about
   the bus, not about being woken: a `registered` inbox topic on a `no-inbox` session
   means mail will pile up unread with nothing to announce it.

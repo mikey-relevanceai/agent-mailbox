@@ -2,15 +2,16 @@
 //! ([ADR-0038](../../docs/adr/0038-codex-queue-is-the-codex-wake-wire.md)).
 //!
 //! `codex queue --thread <id> --message <text>` stores the text in Codex's own queue.
-//! The process that has the thread open starts a turn with it as soon as the session is
-//! idle, so a wake sent mid-turn waits and never interrupts (measured on 0.166.0 and
+//! The process that has the thread open starts a turn with it once the session is idle, so a wake sent mid-turn waits and never interrupts (measured on 0.166.0 and
 //! 0.177.3).
 //!
 //! **Exit 0 does not mean the session is running.** Codex queues to an ended thread just
 //! as happily, and the message then costs a turn whenever that thread is next resumed.
-//! So [`crate::wake`] delivers only to a thread [`crate::codex_threads`] reports live.
+//! So [`crate::codex_wakes`] sends nothing to a thread that [`crate::codex_threads`]
+//! reports ended.
 
 use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -18,8 +19,8 @@ use std::time::Duration;
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
-use tokio::io::AsyncReadExt;
-use tokio::process::{Child, ChildStderr};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Child;
 
 use mailbox_harness::home::ENV_CODEX_HOME;
 use mailbox_protocol::CodexThreadId;
@@ -29,17 +30,17 @@ use crate::reminder::Reminder;
 /// Names the `codex` binary outright. Nothing else is tried when it is set.
 pub const ENV_CODEX_BIN: &str = "MAILBOX_CODEX_BIN";
 
-/// How long one `codex queue` may take. It took 0.04 s when measured. Later wakes wait
-/// behind it ([`crate::codex_wakes`]), so this bounds how long a stuck one holds them up.
+/// How long one `codex queue` may take. It took 0.04 s when measured. The session's next wake
+/// waits for it.
 const QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long [`CodexCli::check`] may take. Below the CLI's own wait for the answer.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// How much of a failed command's stderr goes in the error, and how long to wait for the
-/// rest of it once the command has exited.
-const MAX_STDERR_BYTES: usize = 500;
-const STDERR_GRACE: Duration = Duration::from_millis(200);
+/// How much of what a command prints is kept, and how long to wait for the rest of it once
+/// the command has exited.
+const MAX_OUTPUT_BYTES: usize = 500;
+const OUTPUT_GRACE: Duration = Duration::from_millis(200);
 
 /// Added to every Codex wake. Codex shows a queued message as if the user had typed it
 /// and has no equivalent of Claude Code's "from another session" wrapper, so the text
@@ -73,8 +74,28 @@ pub enum CodexQueueError {
     #[error("`codex queue` failed ({status}): {stderr}")]
     Exit { status: ExitStatus, stderr: String },
 
+    #[error("{} has no `queue` command; it is too old", program.display())]
+    NoQueueCommand { program: PathBuf },
+
     #[error("`codex queue` did not finish within {after:?} and was killed")]
     Timeout { after: Duration },
+}
+
+impl CodexQueueError {
+    /// Whether this `codex` will fail every time, so that nothing can be woken with it.
+    /// Being slow, or the daemon being out of file descriptors, says nothing about that.
+    pub fn is_permanent(&self) -> bool {
+        match self {
+            Self::NoHome | Self::NoBinary | Self::NoQueueCommand { .. } | Self::Exit { .. } => true,
+            Self::Spawn { source, .. } => {
+                matches!(
+                    source.kind(),
+                    ErrorKind::NotFound | ErrorKind::PermissionDenied
+                ) || source.raw_os_error() == Some(nix::libc::ENOEXEC)
+            }
+            Self::Timeout { .. } => false,
+        }
+    }
 }
 
 impl CodexCli {
@@ -95,11 +116,9 @@ impl CodexCli {
         reminder: &Reminder,
     ) -> Result<(), CodexQueueError> {
         let text = message(reminder);
-        self.run(
-            &["queue", "--thread", thread.as_str(), "--message", &text],
-            self.timeout,
-        )
-        .await
+        self.run(&["queue", "--thread", thread.as_str(), "--message", &text])
+            .await
+            .map(drop)
     }
 
     /// Whether this `codex` runs and has a `queue` command, queueing nothing.
@@ -107,10 +126,23 @@ impl CodexCli {
     /// An executable file is not enough to promise a wake. An npm install's `codex`
     /// needs `node`, and an old one has no `queue`.
     pub async fn check(&self) -> Result<(), CodexQueueError> {
-        self.run(&["queue", "--help"], CHECK_TIMEOUT).await
+        let quick = Self {
+            timeout: self.timeout.min(CHECK_TIMEOUT),
+            ..self.clone()
+        };
+        // Codex takes a word it does not know for a prompt, prints its general help and
+        // exits 0 (measured on 0.166.0), so the status alone proves nothing.
+        if quick.run(&["queue", "--help"]).await?.contains("--thread") {
+            Ok(())
+        } else {
+            Err(CodexQueueError::NoQueueCommand {
+                program: self.program.clone(),
+            })
+        }
     }
 
-    async fn run(&self, args: &[&str], timeout: Duration) -> Result<(), CodexQueueError> {
+    /// Run `codex` to its end and return the start of what it printed.
+    async fn run(&self, args: &[&str]) -> Result<String, CodexQueueError> {
         let spawn_error = |source| CodexQueueError::Spawn {
             program: self.program.clone(),
             source,
@@ -120,7 +152,7 @@ impl CodexCli {
             .args(args)
             .env(ENV_CODEX_HOME, &self.home)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
@@ -129,39 +161,54 @@ impl CodexCli {
         }
         let mut child = command.spawn().map_err(spawn_error)?;
         let mut group = GroupKill::of(&child);
+        let mut stdout = child.stdout.take().expect("stdout is piped");
         let mut stderr = child.stderr.take().expect("stderr is piped");
 
-        let mut said = Vec::new();
-        let exited = tokio::time::timeout(timeout, async {
+        let (mut printed, mut complained) = (Vec::new(), Vec::new());
+        let exited = tokio::time::timeout(self.timeout, async {
             // Read while waiting, or a full pipe would block the child.
             tokio::select! {
                 status = child.wait() => status,
-                () = keep_first(&mut stderr, &mut said) => child.wait().await,
+                _ = async { tokio::join!(
+                    keep_first(&mut stdout, &mut printed),
+                    keep_first(&mut stderr, &mut complained),
+                ) } => child.wait().await,
             }
         })
         .await;
         let status = match exited {
             Ok(status) => status.map_err(spawn_error)?,
-            Err(_elapsed) => return Err(CodexQueueError::Timeout { after: timeout }),
+            Err(_elapsed) => {
+                return Err(CodexQueueError::Timeout {
+                    after: self.timeout,
+                });
+            }
         };
         group.disarm();
-        if status.success() {
-            return Ok(());
-        }
-        // Bounded, because something the command left running can hold the pipe open.
-        let _ = tokio::time::timeout(STDERR_GRACE, keep_first(&mut stderr, &mut said)).await;
-        Err(CodexQueueError::Exit {
-            status,
-            stderr: String::from_utf8_lossy(&said).trim().to_string(),
+        // Bounded, because something the command left running can hold the pipes open.
+        let _ = tokio::time::timeout(OUTPUT_GRACE, async {
+            tokio::join!(
+                keep_first(&mut stdout, &mut printed),
+                keep_first(&mut stderr, &mut complained),
+            )
         })
+        .await;
+        if status.success() {
+            Ok(String::from_utf8_lossy(&printed).into_owned())
+        } else {
+            Err(CodexQueueError::Exit {
+                status,
+                stderr: String::from_utf8_lossy(&complained).trim().to_string(),
+            })
+        }
     }
 }
 
-/// Read `from` to its end, keeping the first [`MAX_STDERR_BYTES`] in `kept`.
-async fn keep_first(from: &mut ChildStderr, kept: &mut Vec<u8>) {
+/// Read `from` to its end, keeping the first [`MAX_OUTPUT_BYTES`] in `kept`.
+async fn keep_first(from: &mut (impl AsyncRead + Unpin), kept: &mut Vec<u8>) {
     let mut chunk = [0; 1024];
     while let Ok(read @ 1..) = from.read(&mut chunk).await {
-        let room = MAX_STDERR_BYTES.saturating_sub(kept.len());
+        let room = MAX_OUTPUT_BYTES.saturating_sub(kept.len());
         kept.extend_from_slice(&chunk[..read.min(room)]);
     }
 }
@@ -194,7 +241,7 @@ impl Drop for GroupKill {
 }
 
 /// `path` with `program`'s own directory first. npm and nvm put `node` beside `codex`,
-/// and the daemon's `PATH` often holds neither.
+/// and launchd's `PATH` holds neither.
 fn path_with(program: &Path, path: Option<OsString>) -> Option<OsString> {
     let path = path.unwrap_or_default();
     let beside = program.parent().map(Path::to_path_buf);
@@ -360,7 +407,7 @@ pub(crate) mod tests {
     async fn a_stuck_codex_is_killed_with_its_children() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut cli = fake(dir.path(), HANG);
-        cli.timeout = Duration::from_secs(2);
+        cli.timeout = Duration::from_secs(5);
 
         let (thread, reminder) = (thread(), reminder());
         let (queued, child) =
@@ -407,8 +454,48 @@ pub(crate) mod tests {
         );
 
         match cli.queue(&thread(), &reminder()).await.unwrap_err() {
-            CodexQueueError::Exit { stderr, .. } => assert_eq!(stderr.len(), MAX_STDERR_BYTES),
+            CodexQueueError::Exit { stderr, .. } => assert_eq!(stderr.len(), MAX_OUTPUT_BYTES),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// What each way of not working says about the next wake.
+    #[tokio::test]
+    async fn the_check_tells_a_codex_that_cannot_work_from_a_slow_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let check = |script: &str| {
+            let cli = fake(dir.path(), script);
+            async move { cli.check().await }
+        };
+
+        // The first line of the real help (0.166.0), then the general help it prints
+        // instead for a command it does not know.
+        let queue_help = "echo 'Usage: codex queue [OPTIONS] --thread <THREAD> --message <TEXT>'";
+        let general_help = "echo 'Usage: codex [OPTIONS] [PROMPT]'";
+        // A new program can be slow to start the first time on macOS.
+        while let Err(error) = check(queue_help).await {
+            assert!(matches!(error, CodexQueueError::Timeout { .. }), "{error}");
+        }
+
+        let too_old = check(general_help).await.unwrap_err();
+        assert!(too_old.is_permanent(), "{too_old:?}");
+        let broken = check("exit 127").await.unwrap_err();
+        assert!(broken.is_permanent(), "{broken:?}");
+        let slow = check("exec sleep 60").await.unwrap_err();
+        assert!(!slow.is_permanent(), "{slow:?}");
+    }
+
+    #[test]
+    fn running_out_of_descriptors_does_not_make_codex_unusable() {
+        let spawn = |errno| CodexQueueError::Spawn {
+            program: "/x/codex".into(),
+            source: std::io::Error::from_raw_os_error(errno),
+        };
+        for errno in [nix::libc::ENOENT, nix::libc::EACCES, nix::libc::ENOEXEC] {
+            assert!(spawn(errno).is_permanent(), "{errno}");
+        }
+        for errno in [nix::libc::EMFILE, nix::libc::EAGAIN] {
+            assert!(!spawn(errno).is_permanent(), "{errno}");
         }
     }
 

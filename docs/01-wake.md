@@ -262,10 +262,13 @@ The daemon logs its per-publish outcome at INFO:
 
 | Line | Means |
 |---|---|
-| `woke subscribers after publish` (`delivered` / `unproven` / `no_inbox` / `not_running` / `failed`) | how each subscriber fared. `unproven` is a Codex session that was sent a wake without knowing whether it is running. With a Codex subscriber the line comes when `codex` is done, not when the publish returns |
+| `woke subscribers after publish` (`delivered` / `no_inbox` / `failed` / `quiet` / `codex_started`) | how each Claude Code subscriber fared, and how many Codex ones are being woken. Each of those gets a line of its own, below |
 | `a subscriber has no Claude Code inbox socket, so it cannot be woken` | that session lost its socket after subscribing |
+| `could not deliver a subscriber's wake` | the socket refused the frame; the event is still durable |
+| `woke a Codex session` | `codex queue` took the wake, and the session is running |
+| `queued a wake for a Codex session without knowing whether it is running` | the session's lock could not be read; if it has ended, the wake runs when it is next resumed |
 | `no process has a subscriber's Codex session open in the daemon's CODEX_HOME` | the session ended, or uses another Codex home (`mailbox status` there says which); the event is still durable |
-| `could not deliver a subscriber's wake` | the socket refused the frame, or `codex queue` failed (the line says how); the event is still durable |
+| `could not wake a Codex session` | `codex queue` failed, and the line says how; the event is still durable |
 
 ## Checking how a wake renders
 
@@ -299,8 +302,8 @@ cost; the bridge does not rely on that.
 publish request on a Tokio worker, and Claude Code caps accepted messages at 50 per
 session — so a session that stops draining its inbox is a real state, and an unbounded
 write would hang the publishing adapter and burn the worker thread. A Codex wake can take
-longer, so a publish does not wait for it at all
-([ADR-0038](adr/0038-codex-queue-is-the-codex-wake-wire.md)).
+longer, so a publish does not wait for it at all, and what it says is read from the store
+when it is sent ([ADR-0038](adr/0038-codex-queue-is-the-codex-wake-wire.md)).
 
 **Being busy delays a wake, it does not destroy one.** A message queues at the
 receiver and is read between tool calls. This is why the old turn-boundary re-trigger
@@ -349,6 +352,9 @@ therefore ask the daemon about a Codex session. Three more verdicts are faults, 
 | `other-codex-home` | The session is running, in a Codex home the daemon does not look in | Start the daemon with the session's `CODEX_HOME` |
 | `old-bridge` | The running daemon is older than this feature | Restart it |
 
+Without an answer from the daemon, or when its `codex` is too slow to check, the verdict is
+`unknown`. That is not a fault, and not a promise either.
+
 They also refuse a `gone` Codex session. `codex queue` exits 0 for a session that has
 ended, so the daemon sends nothing unless the lock is held (or could not be read).
 
@@ -357,14 +363,14 @@ so a check that used `flock` could stop a session from starting.
 
 Things that will surprise you:
 
-- An idle session can take up to about 10 seconds to start its turn (0.7 to 9.5 s over 8
-  sends on 0.166.0).
+- An idle session does not start its turn at once. It took 0.7 to 9.5 s over 8 sends on
+  0.166.0, which looks like a poll every 10 s or so (inferred).
 - A session opened or resumed with no prompt cannot be messaged until its first turn.
   Codex runs `SessionStart` then.
 - A thread can outlive its pane, and a wake then runs a turn nobody sees. Plain `codex`
   can use a shared background server, which kept a thread for about a minute after
   `/quit` (one observation, 0.166.0). After `/clear`, the old thread was still open.
-- A burst of N publishes during one turn costs N more turns.
+- A burst of N publishes during one turn costs up to N more turns.
 - A sandboxed Codex session (`workspace-write` or `read-only`) is woken, but its own
   `mailbox` commands cannot reach the bridge's socket. `workspace-write` with
   `sandbox_workspace_write.network_access=true` can.

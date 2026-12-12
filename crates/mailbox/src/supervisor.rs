@@ -358,18 +358,16 @@ impl Supervisor {
 /// # What it does
 ///
 /// A watch is resumed iff some session holding an interest in it is live, or `live`
-/// cannot tell. That
-/// covers both a watch left `Running` by the previous daemon and one left `Stopped`
+/// cannot tell: an unreadable source proves nothing, and nothing starts a skipped watch
+/// later. That covers both a watch left `Running` by the previous daemon and one left `Stopped`
 /// **with interest still attached** — an inconsistent state that the old no-resume
 /// path itself created, and which would otherwise never heal, since `Stopped` means
 /// "torn down, last interest gone" and this contradicts it.
 ///
 /// A watch left `Running` that is NOT resumed is marked `Stopped`, clearing the
 /// previous daemon's stale pid — the unchanged fail-safe: an interest whose
-/// session cannot be proven alive gets no poller, so a dead session's watch cannot
+/// session is known to have ended gets no poller, so a dead session's watch cannot
 /// resurrect a zombie API-poller. The TTL sweeper reclaims the leftover interest.
-/// If the liveness of one is unknown and none is live, the watch is left exactly as it
-/// is: an unreadable source proves nothing, and the watch may still be wanted.
 /// A `Desired` watch is left alone when it is not resumed: it carries no stale pid
 /// to clear, so demoting it would be churn.
 ///
@@ -1156,13 +1154,13 @@ impl Actor {
     ///
     /// The sweeper already proves session liveness from the process table, so it
     /// is the natural owner of a slow retry: once per sweep it re-attempts each
-    /// `Failed` watch that still has a live interested session. [`ensure_running`]
+    /// `Failed` watch that still has an interested session not known to have ended. [`ensure_running`]
     /// starts a fresh attempt — the failure streak was cleared at give-up — so a
     /// transient failure recovers within one sweep, while a genuinely broken
     /// adapter simply crash-loops back to `Failed` and waits for the next sweep.
     /// Retries are therefore bounded to one backoff burst per (slow) sweep
     /// interval, and stop entirely the moment the session ends and its interest is
-    /// reclaimed. A `Failed` watch with no live interested session is left alone —
+    /// reclaimed. A `Failed` watch whose interested sessions have all ended is left alone —
     /// no zombie retries, the same liveness invariant as the TTL sweep itself.
     async fn retry_failed_watches(&mut self, live: &LiveSessions) -> Result<(), SupervisorError> {
         for watch in self.storage.list_watches().await? {
@@ -1170,7 +1168,10 @@ impl Actor {
                 continue;
             }
             let sessions = self.storage.list_watch_interest_sessions(watch.id).await?;
-            if sessions.iter().any(|s| live.is_live(s)) {
+            if sessions
+                .iter()
+                .any(|s| live.liveness(s) != Liveness::NotLive)
+            {
                 // Log after the retry is issued, not before — never claim a retry
                 // that a propagated error would abort (mirrors `reconcile_startup`).
                 self.ensure_running(watch.id).await?;
@@ -1180,7 +1181,7 @@ impl Actor {
                     repo = %watch.target.repo_column(),
                     pr = watch.target.pr_column(),
                     interested = sessions.len(),
-                    "retried a failed watch; an interested session is still alive (slow background retry)"
+                    "retried a failed watch; an interested session has not ended (slow background retry)"
                 );
             }
         }

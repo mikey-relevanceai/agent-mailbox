@@ -70,6 +70,7 @@ use mailbox_protocol::{
 };
 
 use mailbox::bus::Bus;
+use mailbox::codex_wakes::CodexWakes;
 use mailbox::live_sessions::LiveSessions;
 use mailbox::resolver::DefaultResolver;
 use mailbox::storage::{
@@ -105,9 +106,13 @@ const DEFAULT_MAX_CONNECTIONS: usize = 128;
 /// tight-loop the accept path at 100% CPU.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
-/// How long shutdown waits for in-flight connection tasks to finish (so a
-/// committed publish gets its ack out) before dropping the runtime.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long shutdown waits, in all, for adapters to stop, for in-flight connection tasks
+/// to finish (so a committed publish gets its ack out) and for `codex` to take the wakes
+/// in progress, before dropping the runtime.
+///
+/// Below the 5 s after which launchd kills the daemon (`exit timeout` in `launchctl
+/// print`, macOS 26). Killed, it could not take a hung `codex` down with it.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
 
 /// How often the TTL sweeper runs, suspending interests whose session hard-died
 /// without a `SessionEnd`/`unwatch` (design/01 reconcile row).
@@ -198,8 +203,9 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
         PathBuf::new()
     });
     let codex_home = mailbox_harness::home::codex_home_in_use();
-    let waker = Waker::start(&sessions_dir, codex_home.clone());
-    let bus = Bus::with_waker(storage.clone(), waker.clone());
+    let codex_wakes = CodexWakes::new(storage.clone(), codex_home.clone());
+    let waker = Waker::new(&sessions_dir, codex_wakes.clone());
+    let bus = Bus::with_waker(storage.clone(), waker);
 
     // 4. Build the watch supervisor with the default resolver: a `stub` watch
     //    spawns the reference adapter (card 09) and a `github-pr` watch spawns the
@@ -259,13 +265,15 @@ pub async fn run(config: StorageConfig) -> anyhow::Result<()> {
     // 9. Stop the sweeper and tear down every adapter so none outlives the bridge,
     //    then drain in-flight tasks (bounded) and clean up the socket. The lock
     //    releases on drop.
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+    let grace = || deadline.saturating_duration_since(tokio::time::Instant::now());
     sweeper.abort();
     if let Err(err) = supervisor.shutdown().await {
         warn!(error = %err, "supervisor shutdown reported an error");
     }
-    drain_connections(&connections, limits.max_connections).await;
-    // Last, when nothing can publish any more.
-    waker.drain(SHUTDOWN_GRACE).await;
+    drain_connections(&connections, limits.max_connections, grace()).await;
+    // Last, when nothing should publish any more.
+    codex_wakes.drain(grace()).await;
     if let Err(err) = std::fs::remove_file(&socket_path)
         && err.kind() != io::ErrorKind::NotFound
     {
@@ -393,15 +401,15 @@ fn spawn_handler(stream: UnixStream, ctx: &Ctx, connections: &Arc<Semaphore>, li
 /// Wait (bounded) for in-flight connection tasks to finish. Each task holds one
 /// permit, so all [`MAX_CONNECTIONS`] permits being free again means every task
 /// has completed and flushed its reply (e.g. a committed publish's ack).
-async fn drain_connections(connections: &Arc<Semaphore>, max_connections: usize) {
+async fn drain_connections(connections: &Arc<Semaphore>, max_connections: usize, grace: Duration) {
     let all = max_connections as u32;
-    match tokio::time::timeout(SHUTDOWN_GRACE, connections.acquire_many(all)).await {
+    match tokio::time::timeout(grace, connections.acquire_many(all)).await {
         Ok(Ok(_permits)) => info!("drained in-flight connections"),
         // The semaphore is never closed while we hold `connections`, so this arm
         // is unreachable in practice; treat it as "nothing to drain".
         Ok(Err(_closed)) => {}
         Err(_elapsed) => warn!(
-            grace = ?SHUTDOWN_GRACE,
+            ?grace,
             "shutdown grace elapsed with connections still in flight"
         ),
     }

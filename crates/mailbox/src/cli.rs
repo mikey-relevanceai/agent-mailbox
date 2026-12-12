@@ -1140,8 +1140,8 @@ fn wake_line(wake: WakeVerdict) -> String {
             format!("{label} — no live process for this session")
         }
         WakeVerdict::Unknown => format!(
-            "{label} — could not read this session's state from its harness, which is not \
-             evidence either way"
+            "{label} — could not read this session's state, or could not ask the bridge \
+             about it, which is not evidence either way"
         ),
     }
 }
@@ -1449,17 +1449,23 @@ async fn wake_verdict(
     session: &SessionId,
     patience: Duration,
 ) -> WakeVerdict {
-    let local = mailbox::doctor::wake_verdict(session);
-    match session.harness() {
-        Harness::ClaudeCode => return local,
-        Harness::Codex(_) => {}
-    }
+    let daemon = match session.harness() {
+        Harness::ClaudeCode => DaemonVerdict::NoAnswer,
+        Harness::Codex(_) => ask_daemon_to_wake(config, session, patience).await,
+    };
+    mailbox::doctor::wake_verdict_given(session, daemon)
+}
+
+async fn ask_daemon_to_wake(
+    config: &StorageConfig,
+    session: &SessionId,
+    patience: Duration,
+) -> DaemonVerdict {
     let request = Request::CheckWake {
         session: session.clone(),
     };
     let socket = config.socket_path();
-    let asked = tokio::time::timeout(patience, client::send(&socket, &request));
-    let daemon = match asked.await {
+    match tokio::time::timeout(patience, client::send(&socket, &request)).await {
         Ok(Ok(Response::WakeChecked {
             verdict,
             codex_home,
@@ -1469,20 +1475,23 @@ async fn wake_verdict(
         },
         // How a daemon answers a request it has never heard of.
         Ok(Ok(Response::Error { .. })) => DaemonVerdict::PredatesCodex,
+        // A newer daemon may have an answer we do not know.
         Ok(Ok(_)) | Ok(Err(ClientError::Protocol(_))) => {
             warn!("did not understand the bridge's answer to whether it can wake this session");
-            DaemonVerdict::NotUnderstood
+            DaemonVerdict::NoAnswer
         }
         Ok(Err(error)) => {
             debug!(%error, "could not ask the bridge whether it can wake this session");
-            DaemonVerdict::Unreachable
+            DaemonVerdict::NoAnswer
         }
         Err(_elapsed) => {
-            debug!("the bridge did not say in time whether it can wake this session");
-            DaemonVerdict::Unreachable
+            warn!(
+                ?patience,
+                "the bridge did not say in time whether it can wake this session"
+            );
+            DaemonVerdict::NoAnswer
         }
-    };
-    local.confirmed_by(daemon)
+    }
 }
 
 /// A short "what was being attempted" label for a failed request, for the stderr
@@ -2119,9 +2128,11 @@ async fn run_harness_session_start(args: HookArgs) -> anyhow::Result<ExitCode> {
     // Nobody has asked to be woken yet, so there is nobody to refuse. But a message to this
     // inbox would be lost on a daemon that cannot see the session, and the daemon can only
     // say that it is not running, so leave the reason where somebody will look.
-    if let Some(fault) = wake_verdict(&config, &session, CHECK_WAKE_TIMEOUT)
-        .await
-        .fault()
+    // A Claude Code session's own `subscribe` reports its one fault.
+    if args.codex
+        && let Some(fault) = wake_verdict(&config, &session, CHECK_WAKE_TIMEOUT)
+            .await
+            .fault()
     {
         error!(
             session = %session.as_str(),
@@ -3260,8 +3271,8 @@ mod tests {
 
         assert_eq!(
             line(WakeVerdict::Unknown),
-            "unknown — could not read this session's state from its harness, which is not \
-             evidence either way",
+            "unknown — could not read this session's state, or could not ask the bridge \
+             about it, which is not evidence either way",
             "an unreadable registry is not evidence of a fault (ADR-0009)"
         );
     }

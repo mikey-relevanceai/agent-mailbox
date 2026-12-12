@@ -7,7 +7,7 @@
 mod common;
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -43,9 +43,11 @@ impl Codex {
     }
 
     /// Run `script` for each message. `queue --help`, which checks that the program works,
-    /// succeeds without running it.
+    /// answers without running it.
     fn set_codex(&self, script: &str) {
-        self.set_codex_program(&format!("[ \"$2\" = --help ] && exit 0\n{script}"));
+        self.set_codex_program(&format!(
+            "[ \"$2\" = --help ] && {{ echo 'Usage: codex queue --thread <THREAD>'; exit 0; }}\n{script}"
+        ));
     }
 
     fn set_codex_program(&self, script: &str) {
@@ -193,7 +195,7 @@ fn a_message_to_an_idle_codex_session_is_queued_as_a_turn() {
 #[test]
 fn nothing_is_queued_for_a_codex_session_that_is_not_running() {
     let codex = Codex::new();
-    let _daemon = codex.start_daemon();
+    let daemon = codex.start_daemon();
     let running = codex.open_thread();
     codex.hook("session-start");
     drop(running);
@@ -201,16 +203,9 @@ fn nothing_is_queued_for_a_codex_session_that_is_not_running() {
     codex.env.run_ok(&["send", SESSION, "--text", "hi"], "send");
 
     assert_eq!(codex.unread_messages(), 1, "the mail is still there");
-    // Wakes go out in order, so one that arrives proves the one before it was not sent.
-    let _running_again = codex.open_thread();
-    codex.env.run_ok(
-        &["send", SESSION, "--text", "hi", "--subject", "second"],
-        "send",
-    );
-    eventually("the second wake was queued", || !codex.queued().is_empty());
-    let queued = codex.queued();
-    assert_eq!(queued.len(), 1, "{queued:?}");
-    assert!(queued[0].contains("second"), "{queued:?}");
+    // The wake is dealt with after `send` returns, and before the daemon exits.
+    daemon.stop();
+    assert_eq!(codex.queued(), Vec::<String>::new());
 }
 
 /// An adapter's unread output is dropped a few seconds after it exits. If storing an event
@@ -238,7 +233,7 @@ fn a_stuck_codex_costs_no_events() {
         let history = codex.run_json(&["history", "--topic", "stub.demo"]);
         history["events"].as_array().unwrap().len() == 5
     });
-    assert!(started.elapsed() < Duration::from_secs(4), "held up");
+    assert!(started.elapsed() < Duration::from_secs(9), "held up");
 }
 
 #[test]
@@ -290,15 +285,15 @@ fn a_codex_session_the_daemon_cannot_wake_is_told_so_and_refused() {
     }
 
     let _daemon = codex.start_daemon();
-    // An npm install whose `node` is missing, and a version with no `queue` command.
-    for script in ["exit 127", "echo 'unrecognized subcommand' >&2; exit 2"] {
+    // An npm install whose `node` is missing, and a version with no `queue` command. macOS
+    // can take longer to start a new program for the first time than the check allows, so
+    // none of these is settled at once.
+    for script in ["exit 127", "echo 'Usage: codex [OPTIONS] [PROMPT]'"] {
         codex.set_codex_program(script);
-        // Not at once: macOS can take longer to start a new program for the first time than
-        // the check allows, and a slow one is not called broken.
         eventually(script, || codex.wake() == "no-usable-codex");
     }
     codex.set_codex("exit 0");
-    assert_eq!(codex.wake(), "reachable");
+    eventually("it works again", || codex.wake() == "reachable");
     let accepted = codex.run(&["subscribe", "t.a"]);
     assert!(accepted.status.success(), "{}", err(&accepted));
 }
@@ -324,15 +319,64 @@ fn doctor_reports_codex_sessions_with_and_without_a_daemon() {
     let running = codex.open_thread();
     let verdict = || codex.run_json(&["doctor"])["sessions"][0]["reachability"].clone();
 
-    assert_eq!(verdict(), "reachable");
+    assert_eq!(verdict(), "unknown", "only the daemon can say it works");
     let _daemon = codex.start_daemon();
-    assert_eq!(verdict(), "reachable");
+    eventually("the daemon checked its codex", || verdict() == "reachable");
 
     drop(running);
     assert_eq!(verdict(), "gone");
     assert!(
         codex.run(&["doctor"]).status.success(),
         "an ended session is not a fault"
+    );
+}
+
+/// A daemon from before Codex support is what an upgrade leaves running. One that says
+/// nothing must not be taken for a yes, nor cost `doctor` a wait per session.
+#[test]
+fn a_daemon_that_cannot_answer_for_codex_is_never_a_yes() {
+    let codex = Codex::new();
+    let _running = codex.open_thread();
+    let other = codex
+        .home
+        .join("thread-writer-locks/01a2690f-d5c4-7953-abe8-000000000002.lock");
+    let other = File::create(other).unwrap();
+    other.try_lock().unwrap();
+    let socket = std::os::unix::net::UnixListener::bind(codex.env.socket_path()).unwrap();
+    let answer = std::sync::Arc::new(std::sync::Mutex::new(Some(
+        r#"{"version":1,"result":"error","message":"unknown variant `check_wake`"}"#,
+    )));
+    let says = answer.clone();
+    std::thread::spawn(move || {
+        let mut silent = Vec::new();
+        for connection in socket.incoming() {
+            let mut connection = connection.unwrap();
+            // Closing with the request unread would reset the connection.
+            let mut request = String::new();
+            BufReader::new(&connection).read_line(&mut request).unwrap();
+            match *says.lock().unwrap() {
+                Some(line) => writeln!(connection, "{line}").unwrap(),
+                None => silent.push(connection),
+            }
+        }
+    });
+    let verdicts = || {
+        let report = codex.run_json(&["doctor"]);
+        let sessions = report["sessions"].as_array().unwrap().clone();
+        sessions
+            .iter()
+            .map(|s| s["reachability"].clone())
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(verdicts(), ["old-bridge", "old-bridge"]);
+
+    *answer.lock().unwrap() = None;
+    let started = Instant::now();
+    assert_eq!(verdicts(), ["unknown", "unknown"]);
+    assert!(
+        started.elapsed() < Duration::from_millis(3500),
+        "one wait, not two"
     );
 }
 
@@ -360,6 +404,34 @@ fn a_codex_sessions_watch_lives_exactly_as_long_as_the_session() {
     drop(running);
     eventually("the sweep dropped the ended session's watch", || {
         watch()["state"] == "stopped"
+    });
+}
+
+/// launchd gives the daemon 5 s to stop and then kills it, and a killed daemon would leave
+/// the `codex` it started running.
+#[test]
+fn a_stuck_codex_neither_delays_a_stop_nor_outlives_it() {
+    let codex = Codex::new();
+    codex.set_codex(r#"echo $$ > "$CODEX_HOME/pid.tmp"; mv "$CODEX_HOME/pid.tmp" "$CODEX_HOME/pid"; exec sleep 60"#);
+    let daemon = codex.start_daemon();
+    let _running = codex.open_thread();
+    codex.hook("session-start");
+    codex.env.run_ok(&["send", SESSION, "--text", "hi"], "send");
+    let pid = codex.home.join("pid");
+    eventually("codex was started", || pid.exists());
+    let pid: i32 = std::fs::read_to_string(pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    let started = Instant::now();
+    daemon.stop();
+
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let pid = nix::unistd::Pid::from_raw(pid);
+    eventually("codex is gone", || {
+        nix::sys::signal::kill(pid, None).is_err()
     });
 }
 

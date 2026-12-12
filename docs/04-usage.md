@@ -1089,8 +1089,8 @@ unread:
     only a restart fixes it; the line carries the same remedy `doctor` prints.
   - `unregistered` — Claude Code has no record of this session (a non-Claude harness
     looks like this, and so does a Claude Code too old to register itself). Not a fault.
-  - `unknown` — the session registry could not be read, which is not evidence either
-    way. Never reported as a fault, for [ADR-0009](adr/0009-interest-liveness-from-the-waiter-pidfile.md)'s
+  - `unknown` — the session registry could not be read, or the bridge did not answer for a
+    Codex session, which is not evidence either way. Never reported as a fault, for [ADR-0009](adr/0009-interest-liveness-from-the-waiter-pidfile.md)'s
     reason.
 - **inbox topic** — this session's peer-messaging address, plus whether that address is
   `registered` (the `SessionStart` hook does that). If it says `NOT registered`, peers

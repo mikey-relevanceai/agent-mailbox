@@ -46,7 +46,7 @@
 use serde_json::Value;
 use tracing::{info, warn};
 
-use mailbox_protocol::{AdapterId, Event, Subject, Timestamp, Topic};
+use mailbox_protocol::{AdapterId, Event, Harness, Subject, Timestamp, Topic};
 
 use crate::clock::now_millis;
 use crate::reminder;
@@ -236,7 +236,16 @@ impl Bus {
         };
 
         let mut unread_by_session = Vec::with_capacity(sessions.len());
+        let mut codex = Vec::new();
         for session in sessions {
+            match session.harness() {
+                Harness::ClaudeCode => {}
+                // Its mail is read when its wake is sent, which can be later.
+                Harness::Codex(thread) => {
+                    codex.push(thread);
+                    continue;
+                }
+            }
             match self
                 .storage
                 .unread_digest(
@@ -255,7 +264,7 @@ impl Bus {
                 ),
             }
         }
-        waker.wake_all(&unread_by_session, topic);
+        waker.wake_all(&unread_by_session, codex, topic);
     }
 
     /// Subscribe `session` to each of `topics`, baselining its delivery cursor to
